@@ -20,6 +20,8 @@ export default function RoleRedirect() {
         ? '/bursary'
         : role === 'librarian'
           ? '/library'
+            : role === 'boarding_staff'
+              ? '/boarding'
           : `/${role}`;
     navigate(target, { replace: true });
   }, [role, status, loading, navigate]);

@@ -15,13 +15,14 @@ function applyTheme(theme) {
   localStorage.setItem('school-theme', theme);
 }
 
-export default function AppShell({ role, children }) {
+export default function AppShell({ role, children, boardingEnabled }) {
   const { user } = useAuth();
   const portalRole = user?.role === 'principal' ? 'principal' : (user?.role && user.role !== 'admin' ? user.role : role);
   const [open, setOpen] = useState(false);
   const [theme, setTheme] = useState('dark');
   const [school, setSchool] = useState('School');
   const [logo, setLogo] = useState('');
+  const [boardingMode, setBoardingMode] = useState('day_only');
   const [activePrivileges, setActivePrivileges] = useState(user?.active_privileges || []);
 
   useEffect(() => {
@@ -31,10 +32,12 @@ export default function AppShell({ role, children }) {
     getSchoolSettings().then((record) => {
       if (record?.school_name) setSchool(record.school_name);
       setLogo(record?.school_logo || '');
+      setBoardingMode(record?.boarding_mode || 'day_only');
     });
     return subscribeSettings((record) => {
       if (record?.school_name) setSchool(record.school_name);
       setLogo(record?.school_logo || '');
+      setBoardingMode(record?.boarding_mode || 'day_only');
     });
   }, []);
 
@@ -51,7 +54,8 @@ export default function AppShell({ role, children }) {
     document.title = school || 'School Portal';
   }, [school]);
 
-  const portalPath = (roleName) => ({ admin: '/admin', principal: '/principal', teacher: '/teacher', bursar: '/bursary', librarian: '/library', parent: '/parent', student: '/student' }[roleName] || '/workspace');
+  const portalPath = (roleName) => ({ admin: '/admin', principal: '/principal', teacher: '/teacher', bursar: '/bursary', librarian: '/library', boarding_staff: '/boarding', parent: '/parent', student: '/student' }[roleName] || '/workspace');
+  const showBoarding = boardingEnabled ?? ['boarding_only','day_boarding'].includes(boardingMode);
 
   const switchPortal = async (nextRole) => {
     if (!nextRole || nextRole === user?.role) return;
@@ -73,7 +77,7 @@ export default function AppShell({ role, children }) {
   return (
     <div className="min-h-[100dvh] bg-background">
       <aside className="fixed inset-y-0 left-0 z-30 hidden w-64 border-r border-sidebar-border lg:block">
-        <AppSidebar role={portalRole} schoolName={school} schoolLogo={logo} privileges={activePrivileges} isPrimaryAdmin={!!user?.is_primary_admin} restrictedAdmin={!!user?.is_restricted_admin} />
+        <AppSidebar role={portalRole} schoolName={school} schoolLogo={logo} privileges={activePrivileges} isPrimaryAdmin={!!user?.is_primary_admin} restrictedAdmin={!!user?.is_restricted_admin} boardingEnabled={showBoarding} />
       </aside>
 
       <div className="lg:pl-64">
@@ -86,7 +90,7 @@ export default function AppShell({ role, children }) {
                 </Button>
               </SheetTrigger>
               <SheetContent side="left" className="w-64 border-r border-sidebar-border bg-sidebar p-0">
-                <AppSidebar role={portalRole} schoolName={school} schoolLogo={logo} privileges={activePrivileges} isPrimaryAdmin={!!user?.is_primary_admin} restrictedAdmin={!!user?.is_restricted_admin} onNavigate={() => setOpen(false)} />
+                <AppSidebar role={portalRole} schoolName={school} schoolLogo={logo} privileges={activePrivileges} isPrimaryAdmin={!!user?.is_primary_admin} restrictedAdmin={!!user?.is_restricted_admin} boardingEnabled={showBoarding} onNavigate={() => setOpen(false)} />
               </SheetContent>
             </Sheet>
             <span className="hidden min-w-0 truncate font-heading text-sm font-medium text-muted-foreground sm:block">

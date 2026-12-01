@@ -44,6 +44,20 @@
     "track": {
       "type": "string"
     },
+    "boarding_status": {
+      "type": "string",
+      "enum": ["day", "boarder"],
+      "default": "day"
+    },
+    "boarding_house_id": {
+      "type": "string"
+    },
+    "boarding_room_id": {
+      "type": "string"
+    },
+    "boarding_bed": {
+      "type": "string"
+    },
     "status": {
       "type": "string",
       "enum": [

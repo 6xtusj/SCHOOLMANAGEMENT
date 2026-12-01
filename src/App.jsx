@@ -48,6 +48,8 @@ import AdmissionPortal from '@/pages/AdmissionPortal';
 import AdmissionPrint from '@/pages/AdmissionPrint';
 import AdminAdmissions from '@/pages/AdminAdmissions';
 import PrincipalReceiptApprovals from '@/pages/PrincipalReceiptApprovals';
+import AdminBoarding from '@/pages/AdminBoarding';
+import BoardingPortal from '@/pages/BoardingPortal';
 
 const AuthenticatedApp = () => {
   const { isLoadingAuth, isLoadingPublicSettings, authError, navigateToLogin } = useAuth();
@@ -102,6 +104,7 @@ const AuthenticatedApp = () => {
         <Route path="/admin/attendance" element={<AdminAttendance />} />
         <Route path="/admin/staff-attendance" element={<AdminStaffAttendance />} />
         <Route path="/admin/finance" element={<AdminFinance />} />
+        <Route path="/admin/boarding" element={<AdminBoarding />} />
         <Route path="/admin/timetable" element={<AdminTimetable />} />
         <Route path="/admin/resources" element={<AdminResources />} />
         <Route path="/admin/settings" element={<AdminSettings />} />
@@ -117,6 +120,7 @@ const AuthenticatedApp = () => {
         <Route path="/parent/:section?" element={<ParentPortal />} />
         <Route path="/library/:tab?" element={<LibraryPortal />} />
         <Route path="/bursary/:tab?" element={<BursaryPortal />} />
+        <Route path="/boarding/:tab?" element={<BoardingPortal />} />
       </Route>
       <Route path="*" element={<PageNotFound />} />
     </Routes>

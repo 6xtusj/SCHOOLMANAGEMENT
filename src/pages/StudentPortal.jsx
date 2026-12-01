@@ -32,8 +32,13 @@ export default function StudentPortal() {
         setBusy(false);
         return;
       }
-      setStudent(me);
-      setData(await loadLearnerData(me));
+      const learnerData = await loadLearnerData(me);
+      const enrolledStudent = {
+        ...me,
+        boarding_status: learnerData.settings.boarding_mode === 'boarding_only' ? 'boarder' : (me.boarding_status || 'day'),
+      };
+      setStudent(enrolledStudent);
+      setData(learnerData);
       setBusy(false);
     })();
   }, [user?.email]);
@@ -41,7 +46,7 @@ export default function StudentPortal() {
   const title = SECTIONS[section] || 'My portal';
 
   return (
-    <AppShell role="student">
+    <AppShell role="student" boardingEnabled={Boolean(student && data?.settings?.boarding_mode !== 'day_only' && (data?.settings?.boarding_mode === 'boarding_only' || student.boarding_status === 'boarder'))}>
       <PageHeader
         title={section === 'overview' ? `Welcome${user?.full_name ? `, ${user.full_name.split(' ')[0]}` : student?.full_name ? `, ${student.full_name.split(' ')[0]}` : ''}` : title}
         description={student ? `${student.admission_no || ''} · ${student.class_arm_name || student.level}` : 'Your academic record, timetable, results and fees.'}

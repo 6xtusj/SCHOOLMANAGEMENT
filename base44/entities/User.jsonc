@@ -10,12 +10,13 @@
         "teacher",
         "bursar",
         "librarian",
+        "boarding_staff",
         "student",
         "parent",
         "user"
       ],
       "default": "user",
-      "description": "Portal role: admin, principal, teacher, bursar, librarian, student, parent"
+      "description": "Portal role: admin, principal, teacher, bursar, librarian, boarding_staff, student, parent"
     },
     "account_status": {
       "type": "string",

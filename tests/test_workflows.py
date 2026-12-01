@@ -307,6 +307,111 @@ class WorkflowTests(unittest.TestCase):
             response = self.client.post(f'/api/approvals/{request_id}/decision', json={'decision': 'approved'})
             self.assertEqual(response.status_code, 200, response.get_json())
 
+    def test_only_bursary_can_submit_fee_proposals_or_record_payments_and_duplicate_proposals_are_reused(self):
+        payload = {
+            'operation': 'create', 'name': 'Term fees', 'amount': 100,
+            'session': '2026/2027', 'term': 'First Term',
+        }
+        self.login()
+        forbidden_proposal = self.client.post('/api/approvals', json={'kind': 'fee_change', 'payload': payload})
+        self.assertEqual(forbidden_proposal.status_code, 403)
+        forbidden_payment = self.client.post('/api/entities/Payment', json={
+            'student_id': 'student-1', 'amount': 100, 'session': '2026/2027', 'term': 'First Term',
+        })
+        self.assertEqual(forbidden_payment.status_code, 403)
+
+        self.client.post('/api/auth/logout')
+        self.add_account('bursar@school.test', 'bursar')
+        self.login('bursar@school.test', self.password)
+        submitted = self.client.post('/api/approvals', json={'kind': 'fee_change', 'payload': payload})
+        self.assertEqual(submitted.status_code, 201, submitted.get_json())
+        duplicate = self.client.post('/api/approvals', json={'kind': 'fee_change', 'payload': payload})
+        self.assertEqual(duplicate.status_code, 200, duplicate.get_json())
+        self.assertEqual(duplicate.get_json()['id'], submitted.get_json()['id'])
+        self.assertTrue(duplicate.get_json()['duplicate'])
+
+        self.client.post('/api/auth/logout')
+        self.login()
+        requests = self.client.get('/api/approvals')
+        self.assertEqual(requests.status_code, 200)
+        self.assertEqual(len([row for row in requests.get_json() if row['kind'] == 'fee_change']), 1)
+
+    def test_assigned_finance_approval_privilege_cannot_approve_fee_changes(self):
+        admin_id = self.add_account('finance.delegate@school.test', 'admin')
+        request_id = str(uuid.uuid4())
+        with app.db() as conn:
+            conn.execute(
+                'INSERT INTO approval_requests(id,kind,payload_json,requested_by,requested_at) VALUES(?,?,?,?,?)',
+                (request_id, 'fee_change', json.dumps({'operation': 'create', 'name': 'Term fee', 'amount': 100}), 'bursary-user', app.now()),
+            )
+        self.login()
+        grant = self.client.post('/api/admin/staff-privileges', json={
+            'user_id': admin_id, 'privilege_key': 'approve_finance', 'expires_at': '2099-12-31',
+        })
+        self.assertEqual(grant.status_code, 201, grant.get_json())
+        self.client.post('/api/auth/logout')
+        self.login('finance.delegate@school.test', self.password)
+        decision = self.client.post(f'/api/approvals/{request_id}/decision', json={'decision': 'approved'})
+        self.assertEqual(decision.status_code, 403, decision.get_json())
+
+    def test_boarding_roll_call_incidents_and_principal_only_overnight_leave_approval(self):
+        boarder_id = str(uuid.uuid4())
+        self.add_account('boarder@school.test', 'student')
+        warden_id = self.add_account('warden@school.test', 'boarding_staff')
+        with app.db() as conn:
+            self.add_record(conn, 'SchoolSettings', {'boarding_mode': 'day_boarding'})
+            self.add_record(conn, 'Student', {
+                'full_name': 'Boarding Student', 'user_email': 'boarder@school.test',
+                'level': 'JSS 1', 'status': 'Active', 'boarding_status': 'boarder',
+            }, boarder_id)
+
+        self.login('warden@school.test', self.password)
+        overview = self.client.get('/api/boarding/overview')
+        self.assertEqual(overview.status_code, 200, overview.get_json())
+        self.assertEqual([row['id'] for row in overview.get_json()['students']], [boarder_id])
+        roll_call = self.client.post('/api/boarding/attendance', json={
+            'date': '2026-12-01', 'entries': [{'student_id': boarder_id, 'status': 'present'}],
+        })
+        self.assertEqual(roll_call.status_code, 200, roll_call.get_json())
+        incident = self.client.post('/api/boarding/incidents', json={
+            'student_id': boarder_id, 'category': 'Welfare check',
+            'description': 'Student requested a check-in.', 'occurred_at': '2026-12-01T10:00',
+        })
+        self.assertEqual(incident.status_code, 201, incident.get_json())
+        self.assertEqual(len(self.client.get('/api/boarding/incidents').get_json()), 1)
+
+        self.client.post('/api/auth/logout')
+        self.login('boarder@school.test', self.password)
+        routine = self.client.post('/api/boarding/leave', json={
+            'student_id': boarder_id, 'reason': 'Medical appointment', 'destination': 'Clinic',
+            'departure_at': '2026-12-02T09:00', 'return_at': '2026-12-02T13:00',
+        })
+        overnight = self.client.post('/api/boarding/leave', json={
+            'student_id': boarder_id, 'reason': 'Family visit', 'destination': 'Home',
+            'departure_at': '2026-12-03T09:00', 'return_at': '2026-12-04T13:00',
+        })
+        self.assertEqual(routine.status_code, 201, routine.get_json())
+        self.assertEqual(overnight.status_code, 201, overnight.get_json())
+
+        self.client.post('/api/auth/logout')
+        self.login('warden@school.test', self.password)
+        routine_decision = self.client.post(f"/api/boarding/leave/{routine.get_json()['id']}/decision", json={'decision': 'approved'})
+        overnight_decision = self.client.post(f"/api/boarding/leave/{overnight.get_json()['id']}/decision", json={'decision': 'approved'})
+        self.assertEqual(routine_decision.status_code, 200, routine_decision.get_json())
+        self.assertEqual(overnight_decision.status_code, 403, overnight_decision.get_json())
+
+        self.client.post('/api/auth/logout')
+        self.login('principal@school.test', self.password)
+        principal_decision = self.client.post(f"/api/boarding/leave/{overnight.get_json()['id']}/decision", json={'decision': 'approved'})
+        self.assertEqual(principal_decision.status_code, 200, principal_decision.get_json())
+
+    def test_boarding_apis_are_disabled_for_day_only_schools(self):
+        with app.db() as conn:
+            self.add_record(conn, 'SchoolSettings', {'boarding_mode': 'day_only'})
+        self.login()
+        response = self.client.get('/api/boarding/overview')
+        self.assertEqual(response.status_code, 409, response.get_json())
+
     def test_fee_receipt_decisions_are_bursary_only_while_school_account_decisions_remain_principal_only(self):
         receipt_id = str(uuid.uuid4())
         account_id = str(uuid.uuid4())
@@ -972,6 +1077,31 @@ class WorkflowTests(unittest.TestCase):
         self.client.post('/api/auth/logout')
         self.login('principal@school.test', self.password)
         self.assertEqual(self.client.get('/api/admin/email-settings').status_code, 403)
+
+    def test_admin_can_reset_unreadable_email_settings_without_deleting_delivery_history(self):
+        self.login()
+        with app.db() as conn:
+            conn.execute(
+                'INSERT INTO email_provider_config(id,config_encrypted,updated_at,updated_by) VALUES(1,?,?,?)',
+                ('unreadable-encrypted-config', app.now(), 'admin-user'),
+            )
+            conn.execute(
+                'INSERT INTO email_delivery_logs(id,recipient,subject,status,error,actor_user_id,created_at) VALUES(?,?,?,?,?,?,?)',
+                (str(uuid.uuid4()), 'family@school.test', 'Previous message', 'sent', None, 'admin-user', app.now()),
+            )
+        response = self.client.delete('/api/admin/email-settings')
+        self.assertEqual(response.status_code, 200, response.get_json())
+        self.assertEqual(self.client.get('/api/admin/email-settings').status_code, 200)
+        with app.db() as conn:
+            config_count = conn.execute('SELECT COUNT(*) AS count FROM email_provider_config').fetchone()['count']
+            delivery_count = conn.execute('SELECT COUNT(*) AS count FROM email_delivery_logs').fetchone()['count']
+        self.assertEqual(config_count, 0)
+        self.assertEqual(delivery_count, 1)
+
+        self.client.post('/api/auth/logout')
+        self.login('principal@school.test', self.password)
+        forbidden = self.client.delete('/api/admin/email-settings')
+        self.assertEqual(forbidden.status_code, 403, forbidden.get_json())
 
     def test_existing_smtp_settings_are_migrated_out_of_school_settings(self):
         with app.db() as conn:

@@ -10,6 +10,7 @@ import { Badge } from '@/components/ui/badge';
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { items, LEVELS, sortArms, today } from '@/lib/school';
+import { getSchoolSettings } from '@/lib/schoolSettings';
 import { Plus, Pencil, Trash2, Search, GraduationCap, Loader2 } from 'lucide-react';
 
 const blank = {
@@ -30,14 +31,23 @@ export default function AdminStudents() {
   const [editing, setEditing] = useState(null);
   const [form, setForm] = useState(blank);
   const [saving, setSaving] = useState(false);
+  const [boardingMode, setBoardingMode] = useState('day_only');
+  const [boardingHouses, setBoardingHouses] = useState([]);
+  const [boardingRooms, setBoardingRooms] = useState([]);
 
   const load = async () => {
-    const [s, a] = await Promise.all([
+    const [s, a, settings, houses, rooms] = await Promise.all([
       base44.entities.Student.list({ sort: 'full_name', limit: 500 }),
       base44.entities.ClassArm.list({ sort: 'order', limit: 200 }),
+      getSchoolSettings(),
+      base44.entities.BoardingHouse.list({ sort: 'name', limit: 200 }),
+      base44.entities.BoardingRoom.list({ sort: 'name', limit: 500 }),
     ]);
     setStudents(items(s));
     setArms(sortArms(items(a).filter((x) => x.active)));
+    setBoardingMode(settings.boarding_mode || 'day_only');
+    setBoardingHouses(items(houses).filter((house) => house.active !== false));
+    setBoardingRooms(items(rooms).filter((room) => room.active !== false));
     setLoading(false);
   };
 
@@ -57,13 +67,13 @@ export default function AdminStudents() {
 
   const openNew = () => {
     setEditing(null);
-    setForm(blank);
+    setForm({ ...blank, boarding_status: boardingMode === 'boarding_only' ? 'boarder' : 'day' });
     setOpen(true);
   };
 
   const openEdit = (student) => {
     setEditing(student);
-    setForm({ ...blank, ...student });
+    setForm({ ...blank, boarding_status: boardingMode === 'boarding_only' ? 'boarder' : 'day', ...student });
     setOpen(true);
   };
 
@@ -171,6 +181,7 @@ export default function AdminStudents() {
                     </td>
                     <td className="px-4 py-3">
                       <Badge variant={s.status === 'Active' ? 'default' : 'secondary'} className="text-[11px]">{s.status}</Badge>
+                      {boardingMode !== 'day_only' && <Badge className="ml-2 text-[10px]" variant="outline">{boardingMode === 'boarding_only' || s.boarding_status === 'boarder' ? 'Boarder' : 'Day student'}</Badge>}
                     </td>
                     <td className="px-4 py-3">
                       <div className="flex justify-end gap-1">
@@ -218,6 +229,31 @@ export default function AdminStudents() {
                 </SelectContent>
               </Select>
             </Field>
+            {boardingMode !== 'day_only' && <>
+              <Field label="Residence status">
+                {boardingMode === 'boarding_only'
+                  ? <p className="rounded-md border px-3 py-2 text-sm">Boarder (boarding-only school)</p>
+                  : <Select value={form.boarding_status || 'day'} onValueChange={(boarding_status) => setForm((current) => ({ ...current, boarding_status, ...(boarding_status === 'day' ? { boarding_house_id: '', boarding_room_id: '', boarding_bed: '' } : {}) }))}>
+                    <SelectTrigger><SelectValue /></SelectTrigger>
+                    <SelectContent><SelectItem value="day">Day student</SelectItem><SelectItem value="boarder">Boarder</SelectItem></SelectContent>
+                  </Select>}
+              </Field>
+              {(boardingMode === 'boarding_only' || form.boarding_status === 'boarder') && <>
+                <Field label="Boarding house">
+                  <Select value={form.boarding_house_id || 'none'} onValueChange={(value) => setForm((current) => ({ ...current, boarding_house_id: value === 'none' ? '' : value, boarding_room_id: '', boarding_bed: '' }))}>
+                    <SelectTrigger><SelectValue placeholder="Choose a house" /></SelectTrigger>
+                    <SelectContent><SelectItem value="none">Not assigned</SelectItem>{boardingHouses.map((house) => <SelectItem key={house.id} value={house.id}>{house.name}</SelectItem>)}</SelectContent>
+                  </Select>
+                </Field>
+                <Field label="Room">
+                  <Select value={form.boarding_room_id || 'none'} onValueChange={(value) => setForm((current) => ({ ...current, boarding_room_id: value === 'none' ? '' : value, boarding_bed: '' }))}>
+                    <SelectTrigger><SelectValue placeholder="Choose a room" /></SelectTrigger>
+                    <SelectContent><SelectItem value="none">Not assigned</SelectItem>{boardingRooms.filter((room) => room.house_id === form.boarding_house_id).map((room) => <SelectItem key={room.id} value={room.id}>{room.name}</SelectItem>)}</SelectContent>
+                  </Select>
+                </Field>
+                <Field label="Bed label"><Input value={form.boarding_bed || ''} onChange={set('boarding_bed')} placeholder="e.g. Bed 12" /></Field>
+              </>}
+            </>}
             <Field label="Guardian name"><Input value={form.guardian_name || ''} onChange={set('guardian_name')} /></Field>
             <Field label="Guardian phone"><Input value={form.guardian_phone || ''} onChange={set('guardian_phone')} /></Field>
             <Field label="Guardian email (links the parent portal)"><Input type="email" value={form.guardian_email || ''} onChange={set('guardian_email')} placeholder="parent@email.com" /></Field>

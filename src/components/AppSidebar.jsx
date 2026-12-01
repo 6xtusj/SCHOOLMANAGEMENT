@@ -2,7 +2,7 @@ import { Link, NavLink } from 'react-router-dom';
 import {
   LayoutDashboard, Users, GraduationCap, BookOpen, CalendarDays,
   ClipboardCheck, Wallet, Library, Settings, NotebookPen, UserCircle2,
-  BarChart3, FileText, MessageSquare, Bell, Landmark, Coins, BookMarked, ClipboardList, ShieldCheck
+  BarChart3, FileText, MessageSquare, Bell, Landmark, Coins, BookMarked, ClipboardList, ShieldCheck, BedDouble
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 
@@ -20,6 +20,7 @@ const learnerGroups = (base, overviewLabel, overviewHint, includeSubjectSelectio
     { to: `${base}/finance`, label: 'Invoices & payments', icon: Wallet },
   ] },
   { group: 'School life', items: [
+    { to: `${base}/boarding`, label: 'Boarding life', icon: BedDouble },
     { to: `${base}/notices`, label: 'Notices', icon: MessageSquare },
     { to: `${base}/library`, label: 'Library', icon: Library },
     { to: `${base}/documents`, label: 'Documents', icon: FileText },
@@ -53,6 +54,7 @@ export const NAV = {
     ] },
     { group: 'Operations', items: [
       { to: '/admin/finance', label: 'Fees & Finance', icon: Wallet },
+      { to: '/admin/boarding', label: 'Boarding management', icon: BedDouble },
       { to: '/admin/resources', label: 'School Resources', icon: Library },
       { to: '/admin/settings', label: 'School Settings', icon: Settings },
     ] },
@@ -99,6 +101,16 @@ export const NAV = {
       { to: '/account/notifications', label: 'Notifications', icon: Bell },
     ] },
   ],
+  boarding_staff: [
+    { group: 'Boarding', items: [
+      { to: '/boarding', label: 'Boarding dashboard', icon: LayoutDashboard, end: true },
+      { to: '/boarding/attendance', label: 'Boarding roll-call', icon: ClipboardCheck },
+      { to: '/boarding/leave', label: 'Leave requests', icon: NotebookPen },
+      { to: '/boarding/incidents', label: 'Welfare & incidents', icon: ShieldCheck },
+      { to: '/account/profile', label: 'Profile & settings', icon: UserCircle2 },
+      { to: '/account/notifications', label: 'Notifications', icon: Bell },
+    ] },
+  ],
   bursar: [
     { group: 'Bursary', items: [
       { to: '/bursary', label: 'Bursary desk', icon: Landmark, end: true },
@@ -140,12 +152,19 @@ const PRIVILEGE_LINKS = {
   approve_documents: { to: '/admin/resources', label: 'Document approvals', icon: ClipboardCheck },
   manage_library: { to: '/library', label: 'Library management', icon: Library },
   manage_staff_records: { to: '/admin/staff', label: 'Staff records', icon: Users },
+  manage_boarding: { to: '/boarding', label: 'Boarding operations', icon: BedDouble },
+  approve_boarding_overnight: { to: '/boarding/leave', label: 'Overnight leave approvals', icon: NotebookPen },
+  view_boarding_incidents: { to: '/boarding/incidents', label: 'Boarding welfare records', icon: ShieldCheck },
 };
 
-export default function AppSidebar({ role, schoolName, schoolLogo, onNavigate, privileges = [], isPrimaryAdmin = false, restrictedAdmin = false }) {
-  const baseGroups = restrictedAdmin && role === 'admin'
+export default function AppSidebar({ role, schoolName, schoolLogo, onNavigate, privileges = [], isPrimaryAdmin = false, restrictedAdmin = false, boardingEnabled = false }) {
+  const defaultGroups = restrictedAdmin && role === 'admin'
     ? [{ group: 'Account', items: [{ to: '/admin', label: 'Dashboard', icon: LayoutDashboard, end: true }, { to: '/account/profile', label: 'Profile & settings', icon: UserCircle2 }, { to: '/account/notifications', label: 'Notifications', icon: Bell }] }]
     : (NAV[role] || NAV.student);
+  const baseGroups = ['student','parent'].includes(role)
+    ? defaultGroups.map((group) => ({ ...group, items: group.items.filter((item) => item.to !== `/${role}/boarding`) }))
+      .concat(boardingEnabled ? [{ group: 'Boarding', items: [{ to: `/${role}/boarding`, label: 'Boarding life', icon: BedDouble }] }] : [])
+    : defaultGroups;
   const extraItems = [...new Set(privileges)].map((key) => PRIVILEGE_LINKS[key]).filter(Boolean);
   const groups = [...baseGroups, ...(extraItems.length && !isPrimaryAdmin ? [{ group: 'Additional duties', items: extraItems }] : [])];
   const initials = (schoolName || 'School').slice(0, 2).toUpperCase();

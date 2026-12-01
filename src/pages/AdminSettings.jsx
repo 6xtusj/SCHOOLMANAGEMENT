@@ -60,6 +60,7 @@ async function adminApiRequest(path, options = {}) {
 
 const blank = {
   school_name: '', school_initials: '', school_logo: '', motto: '', address: '', phone: '', email: '',
+  boarding_mode: 'day_only',
   session: '', term: '',
   session_start_date: '', session_end_date: '', term_start_date: '', term_end_date: '', term_resumption_date: '', exam_start_date: '', exam_end_date: '', term_closing_date: '', midterm_breaks: '', holidays: '',
   public_base_url: '',
@@ -95,7 +96,9 @@ export default function AdminSettings() {
   });
   const [clearEmailSecrets, setClearEmailSecrets] = useState([]);
   const [emailSettingsSaving, setEmailSettingsSaving] = useState(false);
+  const [emailSettingsResetting, setEmailSettingsResetting] = useState(false);
   const [emailSettingsSaved, setEmailSettingsSaved] = useState(false);
+  const [emailSettingsResetStatus, setEmailSettingsResetStatus] = useState('');
   const [emailSettingsError, setEmailSettingsError] = useState('');
 
   const loadEmailDeliveries = useCallback(async (offset = 0, append = false) => {
@@ -241,6 +244,7 @@ export default function AdminSettings() {
     setEmailSettingsSaving(true);
     setEmailSettingsError('');
     setEmailSettingsSaved(false);
+    setEmailSettingsResetStatus('');
     try {
       await adminApiRequest('/api/admin/email-settings', {
         method: 'PUT',
@@ -268,6 +272,35 @@ export default function AdminSettings() {
       setEmailSettingsError(error.message || 'Email settings could not be saved.');
     } finally {
       setEmailSettingsSaving(false);
+    }
+  };
+
+  const resetEmailSettings = async () => {
+    if (!window.confirm('Clear the saved email provider settings? Email delivery history and other school data will be kept. You will need to enter your provider settings again.')) return;
+    setEmailSettingsResetting(true);
+    setEmailSettingsError('');
+    setEmailSettingsSaved(false);
+    setEmailSettingsResetStatus('');
+    try {
+      const { data } = await adminApiRequest('/api/admin/email-settings', { method: 'DELETE' });
+      setEmailSettings({
+        provider: 'brevo', sender_email: '', smtp_host: '', smtp_port: 587, smtp_tls: true,
+        smtp_ssl: false, smtp_user: '', gmail_client_id: '',
+      });
+      setEmailSecrets({
+        smtp_password: '', brevo_api_key: '', resend_api_key: '',
+        gmail_client_secret: '', gmail_refresh_token: '',
+      });
+      setEmailSecretStatus({
+        smtp_password: false, brevo_api_key: false, resend_api_key: false,
+        gmail_client_secret: false, gmail_refresh_token: false,
+      });
+      setClearEmailSecrets([]);
+      setEmailSettingsResetStatus(data.message);
+    } catch (error) {
+      setEmailSettingsError(error.message || 'Email settings could not be reset.');
+    } finally {
+      setEmailSettingsResetting(false);
     }
   };
 
@@ -316,6 +349,27 @@ export default function AdminSettings() {
               <Field label="Email"><Input value={form.email || ''} onChange={set('email')} /></Field>
             </div>
           </div>
+        </div>
+
+        <div className="surface mt-5 p-5">
+          <h3 className="font-heading text-sm font-semibold">Boarding school setup</h3>
+          <p className="mt-1 text-xs text-muted-foreground">Choose the school model. Boarding tools and boarder-specific fees are enabled only when boarding is offered.</p>
+          <div className="mt-3 max-w-md">
+            <Field label="School attendance model">
+              <Select value={form.boarding_mode || 'day_only'} onValueChange={set('boarding_mode')}>
+                <SelectTrigger><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="day_only">Day school only</SelectItem>
+                  <SelectItem value="boarding_only">Boarding school only</SelectItem>
+                  <SelectItem value="day_boarding">Day and boarding students</SelectItem>
+                </SelectContent>
+              </Select>
+            </Field>
+          </div>
+          <p className="mt-2 text-xs text-muted-foreground">In a mixed school, assign each student as Day or Boarder in their student record. Boarding-only schools treat all enrolled students as boarders. Set up houses, rooms and beds in Boarding Management.</p>
+          <Button type="button" className="mt-3" onClick={save} disabled={saving || !loaded}>
+            {saving && <Loader2 className="mr-2 h-4 w-4 animate-spin" />} Save boarding setup
+          </Button>
         </div>
 
         <div className="space-y-5">
@@ -385,10 +439,14 @@ export default function AdminSettings() {
         </div>
         <p className="mt-2 text-xs text-muted-foreground">Verify your sender address/domain with Brevo or Resend before sending. Gmail uses Google OAuth (not an API key); use OAuth credentials with the Gmail send scope and a refresh token. Credential values are encrypted on the server and never returned to the browser. Render Free has temporary local storage; use Render Environment variables if these settings must survive a spin-down or redeploy.</p>
         <div className="mt-3 flex flex-wrap items-center gap-3">
-          <Button type="button" onClick={saveEmailSettings} disabled={emailSettingsSaving || !loaded}>
+          <Button type="button" onClick={saveEmailSettings} disabled={emailSettingsSaving || emailSettingsResetting || !loaded}>
             {emailSettingsSaving && <Loader2 className="mr-2 h-4 w-4 animate-spin" />} Save email settings
           </Button>
+          <Button type="button" variant="outline" onClick={resetEmailSettings} disabled={emailSettingsSaving || emailSettingsResetting || !loaded}>
+            {emailSettingsResetting && <Loader2 className="mr-2 h-4 w-4 animate-spin" />} Reset saved email settings
+          </Button>
           {emailSettingsSaved && <span className="text-sm text-success" role="status">Email settings saved.</span>}
+          {emailSettingsResetStatus && <span className="text-sm text-success" role="status">{emailSettingsResetStatus}</span>}
           {emailSettingsError && <span className="text-sm text-destructive" role="alert">{emailSettingsError}</span>}
         </div>
         <div className="mt-5 border-t pt-4">

@@ -93,7 +93,8 @@ export default function FeeReceiptSubmission({ student, settings, fees = [] }) {
     && (!fee.session || fee.session === settings?.session)
     && (!fee.term || fee.term === settings?.term)
     && (!fee.level || fee.level === student?.level)
-    && (!fee.track || fee.track === student?.track));
+    && (!fee.track || fee.track === student?.track)
+    && (!fee.boarding_only || settings?.boarding_mode === 'boarding_only' || student?.boarding_status === 'boarder'));
   const schoolFeeItems = eligibleFees.filter((fee) => (fee.category || 'school_fee') === 'school_fee');
   const otherFees = eligibleFees.filter((fee) => fee.category === 'other_fee');
   useEffect(() => { if (!schoolFeeItems.length && otherFees.length && feeKey === 'school_fees') setFeeKey(otherFees[0].id); }, [schoolFeeItems.length, otherFees.length, feeKey]);

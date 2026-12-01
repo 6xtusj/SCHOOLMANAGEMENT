@@ -64,7 +64,10 @@ export default function BursaryPortal() {
       setArchivedFees(items(f).filter((fee) => !!fee.archived));
       setPayments(items(p));
       setStaffPayments(items(sp));
-      setStudents(items(s).filter((x) => x.status === 'Active'));
+      setStudents(items(s).filter((x) => x.status === 'Active').map((student) => ({
+        ...student,
+        boarding_status: cfg.boarding_mode === 'boarding_only' ? 'boarder' : (student.boarding_status || 'day'),
+      })));
       setStaff(items(st).filter((x) => x.active));
       setSettings(cfg);
       setPeriods(Array.isArray(sessionRows) ? sessionRows : []);
@@ -188,7 +191,7 @@ export default function BursaryPortal() {
               <StudentPayments students={students} payments={payments} fees={fees} session={session} term={term} reload={load} />
             </TabsContent>
             <TabsContent value="fees">
-              <FeeSchedule fees={fees} archivedFees={archivedFees} session={session} term={term} reload={load} />
+              <FeeSchedule fees={fees} archivedFees={archivedFees} session={session} term={term} boardingEnabled={['boarding_only','day_boarding'].includes(settings.boarding_mode)} reload={load} />
             </TabsContent>
             <TabsContent value="status">
               <section className="surface space-y-4 p-4">

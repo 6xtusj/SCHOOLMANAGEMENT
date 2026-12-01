@@ -28,7 +28,8 @@ export default function StudentPayments({ students, payments, fees = [], session
     && (!fee.session || fee.session === session)
     && (!fee.term || fee.term === term)
     && (!fee.level || fee.level === student?.level)
-    && (!fee.track || fee.track === student?.track));
+    && (!fee.track || fee.track === student?.track)
+    && (!fee.boarding_only || student?.boarding_status === 'boarder'));
   const schoolFeeItems = availableFees.filter((fee) => (fee.category || 'school_fee') === 'school_fee');
   const otherFees = availableFees.filter((fee) => fee.category === 'other_fee');
   const selectedFee = otherFees.find((fee) => fee.id === feeKey);

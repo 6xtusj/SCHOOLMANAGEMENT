@@ -10,7 +10,15 @@ This repository contains a React/Vite school-management interface served by a Fl
 - **Students and families:** Parent access is limited to children explicitly linked to their account/email; a class assignment does not make every student a teacher's child. Students can generate their ID card from Profile & Settings.
 - **Other portals:** Principal oversight and approvals, teacher attendance/results/timetable, student/parent finance and report cards, and library management.
 
-The backend enforces role permissions and validates sensitive writes. Fee and salary proposals require the configured Principal approval workflow; submitted bank-transfer receipts do not become ledger payments until Bursary approves them.
+The backend enforces role permissions and validates sensitive writes. Only Bursary can propose fees or record student payments; the Principal approves fee and salary proposals. Admin finance is read-only oversight. Repeated pending fee submissions with the same payload reuse the existing request. Submitted bank-transfer receipts do not become ledger payments until Bursary approves them.
+
+### Boarding schools
+
+Admin → Settings offers **Day school only**, **Boarding school only**, or **Day and boarding students**. Day-only mode hides boarding tools. In mixed schools, Admin assigns each learner as a day student or boarder in their student record; boarding-only mode treats all active learners as boarders. Admin → Boarding management configures houses, gender eligibility, capacity, rooms, bed labels and wardens. Student room/bed assignments are checked for house/room validity, capacity and duplicate bed allocation.
+
+Invite staff with the **boarding_staff** role for a dedicated Warden/Matron portal, or use Staff roles & additional privileges to grant and revoke boarding duties on an existing staff account. Boarding staff can record daily roll-call, routine leave decisions and welfare incidents. Overnight leave requires Principal approval; a requester cannot approve their own request. Students and linked parents see boarding details, roll-call history and leave requests only for a boarder. Boarding-only fee items are configured by Bursary and require Principal approval like other fee changes.
+
+Welfare/incident records are restricted to authorised boarding staff, Principal and Admin. Confirm local safeguarding, retention and emergency-response policies before recording real student welfare information.
 
 ## Local setup
 
@@ -69,6 +77,8 @@ The repository includes a Render Blueprint in `render.yaml`. Use separate Neon d
 7. Test each role and school workflow with demo data, review logs, and verify backups before entering real student or financial data.
 
 Existing SQLite records are not automatically migrated to Neon. Do not switch production to a new database until its data has been deliberately migrated and verified. Keep the source database unchanged until then.
+
+If saved email settings cannot be decrypted because the original `SECRET_KEY` is unavailable, first try restoring that exact key. As a last resort, an Admin can use **Reset saved email settings** in Admin → Settings, then enter and test the provider credentials again. This clears only the encrypted database email configuration; email delivery history and other school data are retained. Server environment email settings are not changed by this reset.
 
 ## Oracle VM and optional Netlify frontend
 

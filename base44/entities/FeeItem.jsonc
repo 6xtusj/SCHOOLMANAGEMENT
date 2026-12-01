@@ -13,7 +13,8 @@
     "pay_once_per_term": { "type": "boolean", "default": false },
     "deadline": { "type": "string" },
     "penalty_type": { "type": "string", "enum": ["none", "extra_fee", "withhold_results"], "default": "none" },
-    "penalty_amount": { "type": "number", "default": 0 }
+    "penalty_amount": { "type": "number", "default": 0 },
+    "boarding_only": { "type": "boolean", "default": false }
   },
   "required": ["name", "amount"],
   "description": "Fee schedule item used by the original finance screens."

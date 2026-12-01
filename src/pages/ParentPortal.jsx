@@ -58,7 +58,8 @@ export default function ParentPortal() {
     if (!active) return;
     setLoadingChild(true);
     (async () => {
-      setData(await loadLearnerData(active));
+      const learnerData = await loadLearnerData(active);
+      setData(learnerData);
       setLoadingChild(false);
     })();
   }, [active?.id]);
@@ -70,7 +71,7 @@ export default function ParentPortal() {
   const title = SECTIONS[section] || 'My children';
 
   return (
-    <AppShell role="parent">
+    <AppShell role="parent" boardingEnabled={Boolean(active && data?.settings?.boarding_mode !== 'day_only' && (data?.settings?.boarding_mode === 'boarding_only' || active.boarding_status === 'boarder'))}>
       <PageHeader
         title={section === 'overview' ? `Welcome${user?.full_name ? `, ${user.full_name.split(' ')[0]}` : ''}` : title}
         description={active ? `${active.full_name} · ${active.class_arm_name || active.level}` : 'Results, attendance and fees for each child linked to your account.'}

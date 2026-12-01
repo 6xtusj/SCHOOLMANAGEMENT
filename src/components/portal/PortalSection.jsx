@@ -13,6 +13,7 @@ import NotificationsSection from '@/components/portal/sections/NotificationsSect
 import ProfileSection from '@/components/portal/sections/ProfileSection';
 import SubjectSelectionSection from '@/components/portal/sections/SubjectSelectionSection';
 import StudentSubjectTeachers from '@/components/portal/sections/StudentSubjectTeachers';
+import BoardingSection from '@/components/portal/sections/BoardingSection';
 
 export const SECTIONS = {
   overview: 'Overview',
@@ -29,6 +30,7 @@ export const SECTIONS = {
   syllabi: 'Syllabi & past questions',
   notifications: 'Notification settings',
   profile: 'Profile & settings',
+  boarding: 'Boarding life',
 };
 
 export default function PortalSection({ section, ctx }) {
@@ -61,6 +63,8 @@ export default function PortalSection({ section, ctx }) {
       return <NotificationsSection />;
     case 'profile':
       return <ProfileSection student={ctx.isLearner ? student : null} settings={settings} profile={profile} user={user} promotionHistory={promotionHistory} transferHistory={transferHistory} onSaved={reload} />;
+    case 'boarding':
+      return <BoardingSection student={student} settings={settings} />;
     default:
       return (
         <StudentWorkspace

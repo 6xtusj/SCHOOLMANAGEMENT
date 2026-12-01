@@ -750,8 +750,8 @@ def notify_roles(roles, category, subject, body, exclude_user_id=None, action_la
 def notify_notice_recipients(notice):
     audience = notice.get('audience', 'all')
     roles = {
-        'all': ('admin', 'principal', 'bursar', 'teacher', 'staff', 'librarian', 'student', 'parent'),
-        'staff': ('admin', 'principal', 'bursar', 'teacher', 'staff', 'librarian'),
+        'all': ('admin', 'principal', 'bursar', 'teacher', 'staff', 'librarian', 'boarding_staff', 'student', 'parent'),
+        'staff': ('admin', 'principal', 'bursar', 'teacher', 'staff', 'librarian', 'boarding_staff'),
         'students': ('student',),
         'parents': ('parent',),
     }.get(audience, ())
@@ -945,6 +945,9 @@ def migrate_schema(c):
     c.execute("CREATE TABLE IF NOT EXISTS admission_number_counters (admission_year TEXT PRIMARY KEY, last_number INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL)")
     c.execute("CREATE TABLE IF NOT EXISTS staff_privileges (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, privilege_key TEXT NOT NULL, granted_by TEXT NOT NULL, created_at TEXT NOT NULL, starts_at TEXT NOT NULL, expires_at TEXT, revoked_at TEXT, note TEXT NOT NULL DEFAULT '')")
     c.execute("CREATE TABLE IF NOT EXISTS staff_admin_access (user_id TEXT PRIMARY KEY, restrict_admin INTEGER NOT NULL DEFAULT 0, updated_by TEXT NOT NULL, updated_at TEXT NOT NULL)")
+    c.execute("CREATE TABLE IF NOT EXISTS boarding_attendance (id TEXT PRIMARY KEY, student_id TEXT NOT NULL, attendance_date TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('present','absent','late','away')), note TEXT NOT NULL DEFAULT '', recorded_by TEXT NOT NULL, recorded_at TEXT NOT NULL, UNIQUE(student_id,attendance_date))")
+    c.execute("CREATE TABLE IF NOT EXISTS boarding_leave_requests (id TEXT PRIMARY KEY, student_id TEXT NOT NULL, requested_by TEXT NOT NULL, reason TEXT NOT NULL, destination TEXT NOT NULL DEFAULT '', departure_at TEXT NOT NULL, return_at TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','approved','rejected')), decision_note TEXT NOT NULL DEFAULT '', reviewed_by TEXT, reviewed_at TEXT, created_at TEXT NOT NULL)")
+    c.execute("CREATE TABLE IF NOT EXISTS boarding_incidents (id TEXT PRIMARY KEY, student_id TEXT NOT NULL, category TEXT NOT NULL, description TEXT NOT NULL, occurred_at TEXT NOT NULL, action_taken TEXT NOT NULL DEFAULT '', reported_by TEXT NOT NULL, created_at TEXT NOT NULL)")
     c.execute("CREATE INDEX IF NOT EXISTS idx_staff_privileges_user_active ON staff_privileges(user_id,revoked_at,starts_at,expires_at)")
     c.execute("CREATE INDEX IF NOT EXISTS idx_admission_number_year ON admission_number_counters(admission_year)")
     c.execute("INSERT OR IGNORE INTO schema_migrations(version,applied_at) VALUES(9,?)", (now(),))
@@ -990,7 +993,7 @@ def _staff_record_for_user(conn, user):
     return {'id':staff_id,'data':json.dumps(profile)}
 
 def _staff_roles():
-    return ('teacher','staff','principal','bursar','librarian','admin')
+    return ('teacher','staff','principal','bursar','librarian','boarding_staff','admin')
 
 
 STAFF_PRIVILEGE_CATALOG = {
@@ -1014,6 +1017,9 @@ STAFF_PRIVILEGE_CATALOG = {
     'manage_documents': ('Manage school documents', 'Manage authorised school document and resource workflows.'),
     'manage_library': ('Manage library', 'Manage book catalogue and library loans.'),
     'manage_staff_records': ('Manage staff records', 'View and update staff directory records.'),
+    'manage_boarding': ('Manage boarding operations', 'Manage boarder allocations, roll-call, routine leave approvals, and boarding incidents.'),
+    'approve_boarding_overnight': ('Approve overnight boarding leave', 'Approve overnight or exceptional boarding leave requests.'),
+    'view_boarding_incidents': ('View boarding welfare incidents', 'View confidential boarding welfare and incident records.'),
 }
 
 
@@ -1037,6 +1043,13 @@ def has_staff_privilege(user, privilege_key, conn=None):
 
 
 ENDPOINT_PRIVILEGE_MAP = {
+    'boarding_overview': 'manage_boarding',
+    'boarding_attendance_list': 'manage_boarding',
+    'boarding_attendance_save': 'manage_boarding',
+    'boarding_leave_list': 'manage_boarding',
+    'boarding_leave_decision': 'manage_boarding',
+    'boarding_incident_list': 'view_boarding_incidents',
+    'boarding_incident_create': 'manage_boarding',
     'workflow_staff_attendance_list': 'manage_staff_attendance',
     'workflow_staff_attendance_save': 'manage_staff_attendance',
     'admission_application_list': 'manage_admissions',
@@ -1153,7 +1166,7 @@ def _available_portal_roles(conn, user):
     if linked_child:
         roles.append('parent')
     # Keep only supported portal roles and retain their stable display order.
-    allowed = {'admin','principal','teacher','bursar','librarian','student','parent'}
+    allowed = {'admin','principal','teacher','bursar','librarian','boarding_staff','student','parent'}
     return list(dict.fromkeys(role for role in roles if role in allowed))
 
 
@@ -1656,7 +1669,7 @@ def approval_create():
     if kind not in ('fee_change','salary_change','salary_payment','curriculum_change','result_publish') or not isinstance(payload,dict): return jsonify(error='A supported approval kind and payload are required.'),400
     role=current_user()['role']
     if kind in ('salary_change','salary_payment') and role!='bursar': return jsonify(error='Only Bursary can submit salary proposals.'),403
-    if kind=='fee_change' and role not in ('bursar','admin'): return jsonify(error='Only Bursary or Admin may submit fee proposals.'),403
+    if kind=='fee_change' and role!='bursar': return jsonify(error='Only Bursary may submit fee proposals.'),403
     if kind=='salary_payment':
         with db() as c:
             settings_row=c.execute("SELECT data FROM records WHERE entity='SchoolSettings' ORDER BY updated_date DESC LIMIT 1").fetchone()
@@ -1668,8 +1681,15 @@ def approval_create():
             return jsonify(error=f'Salary payment requests may only be submitted on day {request_day} of each month.'),403
     if kind=='curriculum_change' and role!='admin': return jsonify(error='Only Admin can submit curriculum proposals.'),403
     if kind=='result_publish' and role not in ('admin','teacher'): return jsonify(error='Only authorised academic staff can submit report publication proposals.'),403
-    rid=str(uuid.uuid4())
-    with db() as c: c.execute('INSERT INTO approval_requests(id,kind,payload_json,requested_by,requested_at) VALUES(?,?,?,?,?)',(rid,kind,json.dumps(payload),current_user()['id'],now()))
+    serialized_payload=json.dumps(payload,sort_keys=True,separators=(',',':'))
+    with db() as c:
+        if kind=='fee_change':
+            pending=c.execute("SELECT id,payload_json FROM approval_requests WHERE kind='fee_change' AND status='pending' AND requested_by=? ORDER BY requested_at DESC",(current_user()['id'],)).fetchall()
+            duplicate=next((row for row in pending if json.dumps(json.loads(row['payload_json']),sort_keys=True,separators=(',',':'))==serialized_payload),None)
+            if duplicate:
+                return jsonify(id=duplicate['id'],kind=kind,status='pending',duplicate=True),200
+        rid=str(uuid.uuid4())
+        c.execute('INSERT INTO approval_requests(id,kind,payload_json,requested_by,requested_at) VALUES(?,?,?,?,?)',(rid,kind,serialized_payload,current_user()['id'],now()))
     audit(current_user(),'approval_requested',kind,rid)
     if kind in ('fee_change','salary_change','salary_payment','curriculum_change'):
         notify_roles(('principal',), 'approvals', 'Approval required',
@@ -1712,16 +1732,18 @@ def approval_decision(rid):
         if not row: return jsonify(error='Approval request not found.'),404
         if row['status']!='pending': return jsonify(error='This request has already been reviewed.'),409
         actor=current_user()
-        if row['kind'] in ('fee_change','salary_change','salary_payment','curriculum_change') and actor['role']!='principal':
-            if not (has_staff_privilege(actor,'approve_finance') or has_staff_privilege(actor,'approve_requests')) or row['requested_by']==actor['id']:
-                return jsonify(error='This proposal requires Principal approval or a separately assigned financial-approval privilege. A requester cannot approve their own proposal.'),403
+        if row['kind'] in ('fee_change','salary_change','salary_payment') and actor['role']!='principal':
+            return jsonify(error='Fee and salary changes require Principal approval. A requester cannot approve their own proposal.'),403
+        if row['kind']=='curriculum_change' and actor['role']!='principal':
+            if not has_staff_privilege(actor,'approve_requests') or row['requested_by']==actor['id']:
+                return jsonify(error='Curriculum changes require Principal or delegated approval. A requester cannot approve their own proposal.'),403
         if row['kind']=='result_publish' and actor['role'] not in ('admin','principal'):
             if not (has_staff_privilege(actor,'approve_results') or has_staff_privilege(actor,'approve_requests')) or row['requested_by']==actor['id']:
                 return jsonify(error='Report publication requires Admin, Principal or separately assigned result-approval access. A requester cannot approve their own proposal.'),403
         if decision=='approved' and row['kind']=='fee_change':
             proposal=json.loads(row['payload_json']); operation=proposal.get('operation','create')
             if operation=='create':
-                fee={k:proposal.get(k) for k in ('name','level','track','amount','session','term','class_arm_id','class_arm_name','category','pay_once_per_term','installments_allowed','deadline','penalty_type','penalty_amount') if k in proposal}
+                fee={k:proposal.get(k) for k in ('name','level','track','amount','session','term','class_arm_id','class_arm_name','category','pay_once_per_term','installments_allowed','deadline','penalty_type','penalty_amount','boarding_only') if k in proposal}
                 fee.setdefault('category','school_fee')
                 fee.setdefault('installments_allowed', False)
                 err=validate_entity('FeeItem',fee)
@@ -1977,6 +1999,15 @@ def admin_email_settings():
     })
 
 
+@app.delete('/api/admin/email-settings')
+@role_required('admin')
+def admin_reset_email_settings():
+    with db() as c:
+        c.execute('DELETE FROM email_provider_config WHERE id=1')
+    audit(current_user(), 'school_email_settings_reset', 'email_provider_config', '1', {})
+    return jsonify(ok=True, message='Saved email provider settings cleared. Email delivery history was retained.')
+
+
 def sync_portal_account_records(conn):
     """Create missing directory records for existing login accounts without changing credentials."""
     primary = conn.execute(
@@ -2006,7 +2037,7 @@ def sync_portal_account_records(conn):
     # Ensure every employed portal account has one stable staff-directory record.
     # This makes Admin/Principal/Bursary/Librarian bank details and payroll use the
     # same staff ID even if an older account only had a PortalProfile.
-    staff_accounts=conn.execute("SELECT id,email,full_name,role,created_date FROM auth_users WHERE role IN ('teacher','staff','principal','bursar','librarian','admin')").fetchall()
+    staff_accounts=conn.execute("SELECT id,email,full_name,role,created_date FROM auth_users WHERE role IN ('teacher','staff','principal','bursar','librarian','boarding_staff','admin')").fetchall()
     for account in staff_accounts:
         email=str(account['email'] or '').lower()
         existing=conn.execute("SELECT id FROM records WHERE entity='StaffProfile' AND lower(json_extract(data,'$.email'))=? LIMIT 1",(email,)).fetchone()
@@ -2420,10 +2451,12 @@ def linked_students(user):
 
 def fee_items_for_student(conn, student, session_name, term_name, category=None):
     rows=conn.execute("SELECT id,data FROM records WHERE entity='FeeItem'").fetchall()
+    settings=_boarding_settings(conn)
     result=[]
     for row in rows:
         fee=json.loads(row['data']); fee['id']=row['id']
         if fee.get('archived') or fee.get('session') not in ('',None,session_name) or fee.get('term') not in ('',None,term_name): continue
+        if fee.get('boarding_only') and not _is_boarder(student,settings): continue
         if fee.get('level') and fee.get('level') not in (student.get('level'), 'all'): continue
         if fee.get('track') and fee.get('track') not in (student.get('track'), 'all'): continue
         if fee.get('class_arm_id') and fee.get('class_arm_id') not in (student.get('class_arm_id'), student.get('class_arm_name')): continue
@@ -2524,6 +2557,10 @@ def payment_fee_error(conn, payment):
 
 def can_read(user, entity, row):
     role=user.get('role')
+    if entity in ('BoardingHouse','BoardingRoom'):
+        return role in ('admin','principal','boarding_staff') or has_staff_privilege(user,'manage_boarding')
+    if entity == 'Student' and role == 'boarding_staff':
+        return row.get('boarding_status','day') == 'boarder'
     read_privileges = {
         'Student': ('register_students','edit_students','delete_students','manage_documents','manage_student_attendance'),
         'Assignment': ('assign_teachers','manage_timetable','manage_staff_records'),
@@ -2544,7 +2581,7 @@ def can_read(user, entity, row):
     if any(has_staff_privilege(user,key) for key in read_privileges.get(entity,())):
         return True
     if entity == 'PortalRequest':
-        if role in ('admin','principal','bursar','librarian'): return True
+        if role in ('admin','principal','bursar','librarian','boarding_staff'): return True
         email=str(user.get('email','')).strip().lower()
         if role == 'student':
             linked_ids={str(x.get('_record_id') or x.get('id') or '') for x in linked_students(user)}
@@ -2630,6 +2667,10 @@ def can_read(user, entity, row):
 
 def can_write(user, entity, action, row=None):
     row=row or {}; role=user.get('role')
+    if entity in ('BoardingHouse','BoardingRoom'):
+        return role == 'admin' or (role == 'principal' and action in ('create','update'))
+    if entity == 'Payment':
+        return role == 'bursar'
     privilege = None
     if entity == 'Student':
         privilege = 'register_students' if action == 'create' else ('edit_students' if action == 'update' else 'delete_students')
@@ -3731,6 +3772,9 @@ def entity_bulk_create(name):
                     return jsonify(error=settings_error),400
             validation_error=validate_entity(name,data)
             if validation_error: return jsonify(error=validation_error),400
+            if name=='Student':
+                boarding_error=_boarding_allocation_error(c,data)
+                if boarding_error: return jsonify(error=boarding_error),400
             rid=str(uuid.uuid4()); stamp=now(); c.execute('INSERT INTO records(id,entity,data,created_date,updated_date) VALUES(?,?,?,?,?)',(rid,name,json.dumps(data),stamp,stamp)); created.append(dict(data,id=rid,created_date=stamp,updated_date=stamp))
     for record in created:
         if name == 'Attendance':
@@ -3809,6 +3853,9 @@ def entity_bulk_update(name):
             if name=='Result' and user['role']=='teacher' and patch.get('status') not in (None,'submitted','correction'): return jsonify(error='Teachers cannot approve or publish results.'),403
             validation_error=validate_entity(name,data)
             if validation_error: return jsonify(error=validation_error),400
+            if name=='Student':
+                boarding_error=_boarding_allocation_error(c,data,exclude_id=str(rid))
+                if boarding_error: return jsonify(error=boarding_error),400
             stamp=now(); c.execute('UPDATE records SET data=?,updated_date=? WHERE id=?',(json.dumps(data),stamp,rid))
             if name == 'SchoolSettings': sync_school_settings_period(c,data,user)
             if name == 'User': c.execute('UPDATE auth_users SET role=?,account_status=?,full_name=COALESCE(?,full_name) WHERE lower(email)=?',(data.get('role','user'),data.get('account_status','active'),data.get('full_name'),str(data.get('email','')).lower()))
@@ -3891,6 +3938,9 @@ def entity_create(name):
                 _sync_admission_counter(c, data.get('admission_no'))
         validation_error = validate_entity(name, data)
         if validation_error: return jsonify(error=validation_error),400
+        if name=='Student':
+            boarding_error=_boarding_allocation_error(c,data)
+            if boarding_error: return jsonify(error=boarding_error),400
         if name == 'Attendance' and attendance_record_exists(c,data):
             return jsonify(error='Attendance has already been recorded for this student on this date.'),409
         if name == 'Result':
@@ -4037,6 +4087,9 @@ def entity_update(name,rid):
         if name=='Result' and user['role']=='teacher' and patch.get('status') not in (None,'submitted','correction'): return jsonify(error='Teachers cannot approve or publish results.'),403
         validation_error = validate_entity(name, data)
         if validation_error: return jsonify(error=validation_error),400
+        if name=='Student':
+            boarding_error=_boarding_allocation_error(c,data,exclude_id=rid)
+            if boarding_error: return jsonify(error=boarding_error),400
         data.update({})
         c.execute('UPDATE records SET data=?,updated_date=? WHERE id=?',(json.dumps(data),now(),rid))
         if name == 'SchoolSettings': sync_school_settings_period(c,data,user)
@@ -4087,7 +4140,7 @@ def invite_user():
     if not is_primary_admin_id(current_user()['id']): return jsonify(error='Only the Primary Admin can create or assign portal accounts.'),403
     body=request.get_json(silent=True) or {}; email=str(body.get('email','')).strip().lower(); role=str(body.get('role','user'))
     if not email or not re.match(r'^[^@\s]+@[^@\s]+\.[^@\s]+$', email): return jsonify(error='Enter a valid email address.'),400
-    allowed={'principal','teacher','bursar','librarian','student','parent','admin'}
+    allowed={'principal','teacher','bursar','librarian','boarding_staff','student','parent','admin'}
     if role == 'admin' and not is_primary_admin_id(current_user()['id']): return jsonify(error='Only the Primary Admin can appoint an additional Admin account.'),403
     if role not in allowed: return jsonify(error='Invalid portal role.'),400
     with db() as c:
@@ -5278,7 +5331,7 @@ def admin_staff_privileges_list():
     user=current_user()
     if not is_primary_admin_id(user['id']): return jsonify(error='Only the Primary Admin can manage staff privileges.'),403
     with db() as c:
-        staff=c.execute("SELECT a.id,a.email,a.full_name,a.role,a.account_status,COALESCE(p.restrict_admin,0) AS restrict_admin FROM auth_users a LEFT JOIN staff_admin_access p ON p.user_id=a.id WHERE a.role IN ('teacher','staff','principal','bursar','librarian','admin') AND a.id<>? ORDER BY a.full_name,a.email",(user['id'],)).fetchall()
+        staff=c.execute("SELECT a.id,a.email,a.full_name,a.role,a.account_status,COALESCE(p.restrict_admin,0) AS restrict_admin FROM auth_users a LEFT JOIN staff_admin_access p ON p.user_id=a.id WHERE a.role IN ('teacher','staff','principal','bursar','librarian','boarding_staff','admin') AND a.id<>? ORDER BY a.full_name,a.email",(user['id'],)).fetchall()
         grants=c.execute('SELECT * FROM staff_privileges ORDER BY created_at DESC').fetchall()
     return jsonify(staff=[dict(row) for row in staff],grants=[dict(row,active=(row['revoked_at'] is None and row['starts_at']<=now() and (row['expires_at'] is None or row['expires_at']>now())),label=STAFF_PRIVILEGE_CATALOG.get(row['privilege_key'],(row['privilege_key'],'Unknown privilege'))[0]) for row in grants],catalog=[{'key':key,'label':value[0],'description':value[1]} for key,value in STAFF_PRIVILEGE_CATALOG.items()])
 
@@ -5350,7 +5403,7 @@ def admin_staff_privileges_withdraw(grant_id):
 @role_required('principal')
 def admin_handover_candidates():
     with db() as c:
-        rows=c.execute("SELECT id,email,full_name,role FROM auth_users WHERE role IN ('staff','teacher','bursar','librarian','admin') AND account_status='active' AND id<>? ORDER BY full_name,email",(current_user()['id'],)).fetchall()
+        rows=c.execute("SELECT id,email,full_name,role FROM auth_users WHERE role IN ('staff','teacher','bursar','librarian','boarding_staff','admin') AND account_status='active' AND id<>? ORDER BY full_name,email",(current_user()['id'],)).fetchall()
     return jsonify([dict(r) for r in rows if not is_primary_admin_id(r['id'])])
 
 @app.get('/api/admin-handover')
@@ -5619,7 +5672,7 @@ def payroll_staff_bank_details():
     with db() as c:
         sync_portal_account_records(c)
         staff_rows=c.execute("SELECT r.id,r.data,s.encrypted_payload,s.updated_at FROM records r LEFT JOIN staff_bank_details s ON s.staff_id=r.id WHERE r.entity='StaffProfile' ORDER BY json_extract(r.data,'$.full_name') COLLATE NOCASE").fetchall()
-        auth_rows=c.execute("SELECT id,email,full_name,role,account_status FROM auth_users WHERE role IN ('teacher','staff','principal','bursar','librarian','admin') ORDER BY full_name,email").fetchall()
+        auth_rows=c.execute("SELECT id,email,full_name,role,account_status FROM auth_users WHERE role IN ('teacher','staff','principal','bursar','librarian','boarding_staff','admin') ORDER BY full_name,email").fetchall()
         output=[]
         seen_emails=set()
         for row in staff_rows:
@@ -5721,6 +5774,379 @@ def payroll_payment_process():
         notify_user(staff_id, 'finance', 'Staff salary payment processed',
                     f'A salary payment of {amount:.2f} was processed for {staff_name}.')
     return jsonify(id=pid,status=status,paid_total=total,approved_amount=authorized,remaining=max(authorized-total,0)),201
+
+def _boarding_settings(conn):
+    row=conn.execute("SELECT data FROM records WHERE entity='SchoolSettings' ORDER BY updated_date DESC LIMIT 1").fetchone()
+    return json.loads(row['data']) if row else {}
+
+
+def _boarding_enabled(settings):
+    return settings.get('boarding_mode','day_only') in ('boarding_only','day_boarding')
+
+
+def _is_boarder(student, settings):
+    mode=settings.get('boarding_mode','day_only')
+    return mode=='boarding_only' or (mode=='day_boarding' and student.get('boarding_status')=='boarder')
+
+
+def _boarding_allocation_error(conn, student, exclude_id=None):
+    settings=_boarding_settings(conn)
+    mode=settings.get('boarding_mode','day_only')
+    if mode=='day_only':
+        if student.get('boarding_status')=='boarder' and student.get('boarding_house_id'):
+            return 'Enable boarding in School Settings before assigning a boarding house.'
+        return None
+    status='boarder' if mode=='boarding_only' else student.get('boarding_status','day')
+    if status not in ('day','boarder'):
+        return 'Choose Day student or Boarder.'
+    if status=='day':
+        if student.get('boarding_house_id') or student.get('boarding_room_id') or student.get('boarding_bed'):
+            return 'Day students cannot be assigned a boarding house, room, or bed.'
+        return None
+    house_id=str(student.get('boarding_house_id') or '')
+    room_id=str(student.get('boarding_room_id') or '')
+    if not house_id and not room_id and not student.get('boarding_bed'):
+        return None
+    house_row=conn.execute("SELECT data FROM records WHERE id=? AND entity='BoardingHouse'",(house_id,)).fetchone()
+    if not house_row:
+        return 'Choose an existing boarding house for this boarder.'
+    house=json.loads(house_row['data'])
+    if house.get('active') is False:
+        return 'The selected boarding house is inactive.'
+    if house.get('gender') not in (None,'','Mixed',student.get('gender')):
+        return 'The selected house is not available for this student.'
+    house_capacity=house.get('capacity')
+    if house_capacity is not None:
+        try: house_capacity=int(house_capacity)
+        except (TypeError,ValueError): return 'House capacity must be a whole number.'
+        occupied=0
+        for other in conn.execute("SELECT id,data FROM records WHERE entity='Student'").fetchall():
+            if other['id']==exclude_id: continue
+            other_student=json.loads(other['data'])
+            if _is_boarder(other_student,settings) and other_student.get('boarding_house_id')==house_id and other_student.get('status','Active')=='Active':
+                occupied+=1
+        if occupied>=house_capacity: return 'The selected boarding house is at capacity.'
+    if room_id:
+        room_row=conn.execute("SELECT data FROM records WHERE id=? AND entity='BoardingRoom'",(room_id,)).fetchone()
+        if not room_row:
+            return 'Choose an existing room for this boarder.'
+        room=json.loads(room_row['data'])
+        if room.get('house_id')!=house_id or room.get('active') is False:
+            return 'Choose an active room in the selected house.'
+        bed=str(student.get('boarding_bed') or '').strip()
+        labels=room.get('bed_labels') or []
+        if bed and labels and bed not in labels:
+            return 'Choose a bed label configured for the selected room.'
+        if bed:
+            for other in conn.execute("SELECT id,data FROM records WHERE entity='Student'").fetchall():
+                if other['id']==exclude_id:
+                    continue
+                other_student=json.loads(other['data'])
+                if _is_boarder(other_student,settings) and other_student.get('boarding_room_id')==room_id and other_student.get('boarding_bed')==bed:
+                    return 'That bed is already assigned to another boarder.'
+        capacity=room.get('capacity')
+        if capacity is not None:
+            try: capacity=int(capacity)
+            except (TypeError,ValueError): return 'Room capacity must be a whole number.'
+            occupied=0
+            for other in conn.execute("SELECT id,data FROM records WHERE entity='Student'").fetchall():
+                if other['id']==exclude_id: continue
+                other_student=json.loads(other['data'])
+                if _is_boarder(other_student,settings) and other_student.get('boarding_room_id')==room_id and other_student.get('status','Active')=='Active':
+                    occupied+=1
+            if occupied>=capacity: return 'The selected room is at capacity.'
+    return None
+
+
+def _boarding_permission(user, privilege='manage_boarding'):
+    if not user:
+        return False
+    if user.get('role')=='principal':
+        return True
+    if user.get('role')=='admin' and not is_restricted_admin(user):
+        return True
+    if user.get('role')=='boarding_staff' and privilege=='manage_boarding':
+        return True
+    return has_staff_privilege(user,privilege)
+
+
+def _boarding_student_row(conn, student_id):
+    row=conn.execute("SELECT id,data FROM records WHERE entity='Student' AND id=?",(str(student_id),)).fetchone()
+    if not row:
+        return None
+    student=json.loads(row['data'])
+    student['id']=row['id']
+    return student
+
+
+def _boarding_datetime(value):
+    try:
+        parsed=datetime.fromisoformat(str(value).replace('Z','+00:00'))
+        return parsed
+    except (TypeError,ValueError):
+        return None
+
+
+@app.get('/api/boarding/overview')
+@login_required
+def boarding_overview():
+    user=current_user()
+    if not _boarding_permission(user):
+        return jsonify(error='Boarding staff access is required.'),403
+    with db() as c:
+        settings=_boarding_settings(c)
+        if not _boarding_enabled(settings):
+            return jsonify(error='Boarding features are disabled for this school.'),409
+        house_rows=c.execute("SELECT id,data FROM records WHERE entity='BoardingHouse'").fetchall()
+        room_rows=c.execute("SELECT id,data FROM records WHERE entity='BoardingRoom'").fetchall()
+        student_rows=c.execute("SELECT id,data FROM records WHERE entity='Student'").fetchall()
+        staff_rows=c.execute("SELECT id,email,full_name,role FROM auth_users WHERE role IN ('boarding_staff','principal','admin','staff','teacher') AND account_status='active' ORDER BY full_name,email").fetchall()
+        attendance=c.execute("SELECT attendance_date,COUNT(*) AS total,SUM(CASE WHEN status IN ('present','late') THEN 1 ELSE 0 END) AS present FROM boarding_attendance GROUP BY attendance_date ORDER BY attendance_date DESC LIMIT 30").fetchall()
+        houses=[dict(json.loads(row['data']),id=row['id']) for row in house_rows]
+        rooms=[dict(json.loads(row['data']),id=row['id']) for row in room_rows]
+        students=[]
+        for row in student_rows:
+            student=json.loads(row['data'])
+            if _is_boarder(student,settings) and student.get('status','Active')=='Active':
+                student.update(id=row['id'],boarding_status='boarder')
+                students.append(student)
+        occupants={}
+        for student in students:
+            room_id=str(student.get('boarding_room_id') or '')
+            if room_id:
+                occupants[room_id]=occupants.get(room_id,0)+1
+    return jsonify(
+        boarding_mode=settings.get('boarding_mode','day_only'),
+        houses=houses,
+        rooms=[dict(room,occupancy=occupants.get(room['id'],0)) for room in rooms],
+        students=students,
+        staff=[dict(row) for row in staff_rows],
+        attendance=[dict(row) for row in attendance],
+    )
+
+
+@app.get('/api/boarding/attendance')
+@login_required
+def boarding_attendance_list():
+    if not _boarding_permission(current_user()):
+        return jsonify(error='Boarding staff access is required.'),403
+    date_text=str(request.args.get('date') or datetime.now().date().isoformat())
+    if not _valid_iso_date(date_text):
+        return jsonify(error='Choose a valid attendance date.'),400
+    with db() as c:
+        settings=_boarding_settings(c)
+        if not _boarding_enabled(settings):
+            return jsonify(error='Boarding features are disabled for this school.'),409
+        rows=c.execute("SELECT * FROM boarding_attendance WHERE attendance_date=? ORDER BY student_id",(date_text,)).fetchall()
+    return jsonify([dict(row) for row in rows])
+
+
+@app.post('/api/boarding/attendance')
+@login_required
+def boarding_attendance_save():
+    user=current_user()
+    if not _boarding_permission(user):
+        return jsonify(error='Boarding staff access is required.'),403
+    body=request.get_json(silent=True) or {}
+    date_text=str(body.get('date') or '')
+    entries=body.get('entries')
+    if not _valid_iso_date(date_text) or not isinstance(entries,list) or not entries:
+        return jsonify(error='A valid date and at least one student attendance entry are required.'),400
+    seen=set()
+    with db() as c:
+        settings=_boarding_settings(c)
+        if not _boarding_enabled(settings):
+            return jsonify(error='Boarding features are disabled for this school.'),409
+        stamp=now()
+        for entry in entries:
+            if not isinstance(entry,dict):
+                return jsonify(error='Each attendance entry must be an object.'),400
+            student_id=str(entry.get('student_id') or '')
+            status=str(entry.get('status') or '')
+            note=str(entry.get('note') or '').strip()
+            if student_id in seen:
+                return jsonify(error='A student may appear only once in the attendance register.'),400
+            seen.add(student_id)
+            if status not in ('present','absent','late','away') or len(note)>500:
+                return jsonify(error='Use a supported status and keep notes under 500 characters.'),400
+            student=_boarding_student_row(c,student_id)
+            if not student or not _is_boarder(student,settings):
+                return jsonify(error='Boarding attendance can only be recorded for an enrolled boarder.'),400
+            c.execute("INSERT INTO boarding_attendance(id,student_id,attendance_date,status,note,recorded_by,recorded_at) VALUES(?,?,?,?,?,?,?) ON CONFLICT(student_id,attendance_date) DO UPDATE SET status=excluded.status,note=excluded.note,recorded_by=excluded.recorded_by,recorded_at=excluded.recorded_at",
+                      (str(uuid.uuid4()),student_id,date_text,status,note,user['id'],stamp))
+    audit(user,'boarding_roll_call_saved','boarding_attendance',date_text,{'students':len(entries)})
+    return jsonify(ok=True,saved=len(entries))
+
+
+def boarding_leave_rows_for_student(student_id):
+    with db() as c:
+        rows=c.execute("SELECT * FROM boarding_leave_requests WHERE student_id=? ORDER BY created_at DESC",(student_id,)).fetchall()
+    return [dict(row) for row in rows]
+
+
+@app.get('/api/boarding/mine')
+@login_required
+def boarding_my_record():
+    user=current_user()
+    student_id=str(request.args.get('student_id') or '')
+    linked=linked_students(user)
+    student=next((item for item in linked if str(item.get('_record_id') or item.get('id') or '')==student_id),None)
+    if not student:
+        return jsonify(error='This student is not linked to your account.'),403
+    with db() as c:
+        settings=_boarding_settings(c)
+        if not _boarding_enabled(settings):
+            return jsonify(error='Boarding features are disabled for this school.'),409
+        is_boarder=_is_boarder(student,settings)
+        if not is_boarder:
+            return jsonify(boarding_enabled=True,is_boarder=False,boarding_mode=settings.get('boarding_mode','day_only'))
+        house_row=c.execute("SELECT data FROM records WHERE id=? AND entity='BoardingHouse'",(str(student.get('boarding_house_id') or ''),)).fetchone()
+        room_row=c.execute("SELECT data FROM records WHERE id=? AND entity='BoardingRoom'",(str(student.get('boarding_room_id') or ''),)).fetchone()
+        attendance=c.execute("SELECT attendance_date,status,note FROM boarding_attendance WHERE student_id=? ORDER BY attendance_date DESC LIMIT 60",(student_id,)).fetchall()
+    student['id']=student_id
+    leave_rows=boarding_leave_rows_for_student(student_id)
+    return jsonify(
+        boarding_enabled=True,is_boarder=True,boarding_mode=settings.get('boarding_mode','day_only'),
+        house=json.loads(house_row['data']) if house_row else None,
+        room=json.loads(room_row['data']) if room_row else None,
+        bed=student.get('boarding_bed') or '',
+        attendance=[dict(row) for row in attendance],
+        leave_requests=leave_rows,
+    )
+
+
+@app.get('/api/boarding/leave')
+@login_required
+def boarding_leave_list():
+    user=current_user()
+    with db() as c:
+        settings=_boarding_settings(c)
+        if not _boarding_enabled(settings):
+            return jsonify(error='Boarding features are disabled for this school.'),409
+        if user['role'] in ('student','parent'):
+            linked=linked_students(user)
+            ids={str(student.get('_record_id') or student.get('id') or '') for student in linked if _is_boarder(student,settings)}
+            if not ids:
+                return jsonify([])
+            marks=','.join('?' for _ in ids)
+            rows=c.execute(f"SELECT * FROM boarding_leave_requests WHERE student_id IN ({marks}) ORDER BY created_at DESC",(tuple(ids))).fetchall()
+        elif _boarding_permission(user):
+            rows=c.execute("SELECT * FROM boarding_leave_requests ORDER BY created_at DESC").fetchall()
+        else:
+            return jsonify(error='You do not have permission to view boarding leave requests.'),403
+        students={row['id']:json.loads(row['data']) for row in c.execute("SELECT id,data FROM records WHERE entity='Student'").fetchall()}
+    return jsonify([dict(row,student_name=(students.get(row['student_id']) or {}).get('full_name','')) for row in rows])
+
+
+@app.post('/api/boarding/leave')
+@login_required
+def boarding_leave_create():
+    user=current_user()
+    body=request.get_json(silent=True) or {}
+    student_id=str(body.get('student_id') or '')
+    departure=_boarding_datetime(body.get('departure_at'))
+    return_time=_boarding_datetime(body.get('return_at'))
+    reason=str(body.get('reason') or '').strip()
+    destination=str(body.get('destination') or '').strip()
+    if not student_id or not departure or not return_time or departure>=return_time or not reason or len(reason)>1000 or len(destination)>300:
+        return jsonify(error='Enter a student, reason, destination (up to 300 characters), and valid departure/return times.'),400
+    with db() as c:
+        settings=_boarding_settings(c)
+        if not _boarding_enabled(settings):
+            return jsonify(error='Boarding features are disabled for this school.'),409
+        student=_boarding_student_row(c,student_id)
+        linked={str(item.get('_record_id') or item.get('id') or '') for item in linked_students(user)}
+        if not student or not _is_boarder(student,settings) or (user['role'] in ('student','parent') and student_id not in linked):
+            return jsonify(error='You can request leave only for a boarder linked to your account.'),403
+        if user['role'] not in ('student','parent') and not _boarding_permission(user):
+            return jsonify(error='You do not have permission to create a leave request.'),403
+        request_id=str(uuid.uuid4())
+        stamp=now()
+        c.execute('INSERT INTO boarding_leave_requests(id,student_id,requested_by,reason,destination,departure_at,return_at,created_at) VALUES(?,?,?,?,?,?,?,?)',
+                  (request_id,student_id,user['id'],reason,destination,departure.isoformat(),return_time.isoformat(),stamp))
+    audit(user,'boarding_leave_requested','boarding_leave',request_id,{'student_id':student_id,'departure_at':departure.isoformat(),'return_at':return_time.isoformat()})
+    notify_roles(('boarding_staff','principal','admin'),'operations','Boarding leave request submitted',
+                 f'{student.get("full_name") or "A boarder"} has requested leave from campus.',
+                 exclude_user_id=user['id'],action_label='Review request',action_url='/boarding')
+    return jsonify(id=request_id,status='pending'),201
+
+
+@app.post('/api/boarding/leave/<request_id>/decision')
+@login_required
+def boarding_leave_decision(request_id):
+    user=current_user()
+    body=request.get_json(silent=True) or {}
+    decision=str(body.get('decision') or '')
+    note=str(body.get('note') or '').strip()
+    if decision not in ('approved','rejected') or len(note)>1000:
+        return jsonify(error='Choose approve or reject and keep the decision note under 1000 characters.'),400
+    with db() as c:
+        settings=_boarding_settings(c)
+        if not _boarding_enabled(settings):
+            return jsonify(error='Boarding features are disabled for this school.'),409
+        row=c.execute('SELECT * FROM boarding_leave_requests WHERE id=?',(request_id,)).fetchone()
+        if not row:
+            return jsonify(error='Boarding leave request not found.'),404
+        if row['status']!='pending':
+            return jsonify(error='This leave request has already been reviewed.'),409
+        overnight=(_boarding_datetime(row['return_at']).date()>_boarding_datetime(row['departure_at']).date())
+        if row['requested_by']==user['id']:
+            return jsonify(error='You cannot approve your own leave request.'),403
+        if overnight:
+            if user['role']!='principal' and not _boarding_permission(user,'approve_boarding_overnight'):
+                return jsonify(error='Overnight and exceptional leave requires Principal approval.'),403
+        elif user['role']!='principal' and not _boarding_permission(user):
+            return jsonify(error='Only boarding staff or the Principal can approve routine leave.'),403
+        stamp=now()
+        c.execute("UPDATE boarding_leave_requests SET status=?,decision_note=?,reviewed_by=?,reviewed_at=? WHERE id=? AND status='pending'",
+                  (decision,note,user['id'],stamp,request_id))
+    audit(user,'boarding_leave_'+decision,'boarding_leave',request_id,{'overnight':overnight,'note':note})
+    notify_user(row['requested_by'],'operations',f'Boarding leave {decision}',note or f'The leave request was {decision}.')
+    return jsonify(ok=True,status=decision)
+
+
+@app.get('/api/boarding/incidents')
+@login_required
+def boarding_incident_list():
+    user=current_user()
+    if not _boarding_permission(user,'view_boarding_incidents') and not _boarding_permission(user,'manage_boarding'):
+        return jsonify(error='Boarding welfare record access is required.'),403
+    with db() as c:
+        settings=_boarding_settings(c)
+        if not _boarding_enabled(settings):
+            return jsonify(error='Boarding features are disabled for this school.'),409
+        rows=c.execute("SELECT i.*,s.data AS student_data FROM boarding_incidents i JOIN records s ON s.id=i.student_id WHERE s.entity='Student' ORDER BY i.occurred_at DESC,i.created_at DESC LIMIT 300").fetchall()
+    return jsonify([dict({key:row[key] for key in row.keys() if key!='student_data'},student_name=json.loads(row['student_data']).get('full_name','')) for row in rows])
+
+
+@app.post('/api/boarding/incidents')
+@login_required
+def boarding_incident_create():
+    user=current_user()
+    if not _boarding_permission(user):
+        return jsonify(error='Boarding staff access is required.'),403
+    body=request.get_json(silent=True) or {}
+    student_id=str(body.get('student_id') or '')
+    category=str(body.get('category') or '').strip()
+    description=str(body.get('description') or '').strip()
+    action=str(body.get('action_taken') or '').strip()
+    occurred=str(body.get('occurred_at') or datetime.now().isoformat(timespec='minutes'))
+    if not student_id or not category or len(category)>80 or not description or len(description)>3000 or len(action)>3000 or not _boarding_datetime(occurred):
+        return jsonify(error='Enter a valid boarder, incident category, description, and incident date/time.'),400
+    with db() as c:
+        settings=_boarding_settings(c)
+        if not _boarding_enabled(settings):
+            return jsonify(error='Boarding features are disabled for this school.'),409
+        student=_boarding_student_row(c,student_id)
+        if not student or not _is_boarder(student,settings):
+            return jsonify(error='An incident must be linked to a current boarder.'),400
+        incident_id=str(uuid.uuid4())
+        stamp=now()
+        c.execute('INSERT INTO boarding_incidents(id,student_id,category,description,occurred_at,action_taken,reported_by,created_at) VALUES(?,?,?,?,?,?,?,?)',
+                  (incident_id,student_id,category,description,occurred,action,user['id'],stamp))
+    audit(user,'boarding_incident_reported','boarding_incident',incident_id,{'student_id':student_id,'category':category})
+    return jsonify(id=incident_id,student_name=student.get('full_name','')),201
+
 
 @app.get('/api/report-cards/archive')
 @login_required

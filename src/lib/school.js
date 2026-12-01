@@ -57,6 +57,7 @@ export const billingFor = (student, fees, session, term) =>
     .filter((f) => (!f.session || f.session === session) && (!f.term || f.term === term))
     .filter((f) => !f.level || f.level === student.level)
     .filter((f) => !f.track || f.track === student.track)
+    .filter((f) => !f.boarding_only || student.boarding_status === 'boarder')
     .reduce((sum, f) => sum + (Number(f.amount) || 0), 0);
 
 export const paidFor = (payments) =>

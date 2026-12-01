@@ -27,7 +27,9 @@ export default function ApprovalPanel({ role: roleProp = 'admin' }) {
   const [message, setMessage] = useState('');
   const [processAmounts, setProcessAmounts] = useState({});
   const assigned = new Set(user?.active_privileges || []);
-  const canReviewRequest = (request) => role === 'principal' || (role === 'admin' && request.kind === 'result_publish') || (request.kind === 'result_publish' && (assigned.has('approve_results') || assigned.has('approve_requests'))) || (['fee_change','salary_change','salary_payment','curriculum_change'].includes(request.kind) && (assigned.has('approve_finance') || assigned.has('approve_requests')));
+  const canReviewRequest = (request) => ['fee_change','salary_change','salary_payment'].includes(request.kind)
+    ? role === 'principal'
+    : role === 'principal' || (role === 'admin' && request.kind === 'result_publish') || (request.kind === 'result_publish' && (assigned.has('approve_results') || assigned.has('approve_requests'))) || (request.kind === 'curriculum_change' && assigned.has('approve_requests'));
   const canSubmitProposal = ['admin','principal','bursar'].includes(role) && !assigned.has('approve_finance') && !assigned.has('approve_results') && !assigned.has('approve_requests');
 
   const load = useCallback(async () => {
