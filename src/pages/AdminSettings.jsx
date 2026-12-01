@@ -4,14 +4,14 @@ import AppShell from '@/components/AppShell';
 import PageHeader from '@/components/PageHeader';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
-import { Textarea } from '@/components/ui/textarea';
 import { Label } from '@/components/ui/label';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
-import { items, TERMS } from '@/lib/school';
+import { items } from '@/lib/school';
 import { refreshSchoolSettings } from '@/lib/schoolSettings';
 import { Check, Loader2 } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import PublicSiteEditor from '@/components/admin/PublicSiteEditor';
+import AcademicPeriodManager from '@/components/admin/AcademicPeriodManager';
 
 
 function readCsrfCookie() {
@@ -60,7 +60,7 @@ async function adminApiRequest(path, options = {}) {
 
 const blank = {
   school_name: '', school_initials: '', school_logo: '', motto: '', address: '', phone: '', email: '',
-  session: '2026/2027', term: 'First Term',
+  session: '', term: '',
   session_start_date: '', session_end_date: '', term_start_date: '', term_end_date: '', term_resumption_date: '', exam_start_date: '', exam_end_date: '', term_closing_date: '', midterm_breaks: '', holidays: '',
   public_base_url: '',
   ca_weight: 40, assignment_weight: 10, test_weight: 10, exam_weight: 40, pass_mark: 40,
@@ -112,7 +112,7 @@ export default function AdminSettings() {
 
   useEffect(() => {
     (async () => {
-      const res = await base44.entities.SchoolSettings.list({ limit: 1 });
+      const res = await base44.entities.SchoolSettings.list({ sort: '-updated_date', limit: 1 });
       const record = items(res)[0];
       if (record) {
         setRecordId(record.id);
@@ -158,6 +158,13 @@ export default function AdminSettings() {
     setClearEmailSecrets((current) => current.filter((field) => field !== key));
     setEmailSettingsSaved(false);
   };
+
+  const refreshActivePeriod = useCallback(async () => {
+    const settings = await refreshSchoolSettings();
+    setForm((current) => ({ ...current, ...settings }));
+    if (settings.id) setRecordId(settings.id);
+    setSaved(false);
+  }, []);
 
   const toggleClearEmailSecret = (key) => {
     setClearEmailSecrets((current) => current.includes(key)
@@ -288,7 +295,7 @@ export default function AdminSettings() {
 
   return (
     <AppShell role="admin">
-      <PageHeader title="School settings" description="Identity, current term and how scores are weighted across the school." />
+      <PageHeader title="School settings" description="School identity, academic calendar, email, and result settings." />
 
       <div className="surface mb-5 flex flex-wrap items-center justify-between gap-3 p-4"><div><h3 className="text-sm font-semibold">Additional school workflows</h3><p className="text-xs text-muted-foreground">Manage promotion history and other school-wide workflows.</p></div><div className="flex flex-wrap gap-2"><Button variant="outline" asChild><Link to="/admin/handover">Admin handover</Link></Button><Button asChild><Link to="/admin/workflows">Open workflow desk</Link></Button></div></div>
       <div className="grid gap-5 lg:grid-cols-2">
@@ -311,31 +318,9 @@ export default function AdminSettings() {
           </div>
         </div>
 
-        <div className="surface p-5">
-          <h3 className="font-heading text-sm font-semibold">Academic period</h3>
-          <div className="mt-4 grid grid-cols-2 gap-3">
-            <Field label="Session"><Input value={form.session || ''} onChange={set('session')} placeholder="2025/2026" /></Field>
-            <Field label="Current term">
-              <Select value={form.term} onValueChange={set('term')}>
-                <SelectTrigger><SelectValue /></SelectTrigger>
-                <SelectContent>{TERMS.map((t) => <SelectItem key={t} value={t}>{t}</SelectItem>)}</SelectContent>
-              </Select>
-            </Field>
-          </div>
-
-          <div className="mt-4 grid grid-cols-2 gap-3">
-            <Field label="Session start date"><Input type="date" value={form.session_start_date || ''} onChange={set('session_start_date')} /></Field>
-            <Field label="Session end date"><Input type="date" value={form.session_end_date || ''} onChange={set('session_end_date')} /></Field>
-            <Field label="Current term start date"><Input type="date" value={form.term_start_date || ''} onChange={set('term_start_date')} /></Field>
-            <Field label="Current term end date"><Input type="date" value={form.term_end_date || ''} onChange={set('term_end_date')} /></Field>
-            <Field label="Resumption date"><Input type="date" value={form.term_resumption_date || ''} onChange={set('term_resumption_date')} /></Field>
-            <Field label="Examination starts"><Input type="date" value={form.exam_start_date || ''} onChange={set('exam_start_date')} /></Field>
-            <Field label="Examination ends"><Input type="date" value={form.exam_end_date || ''} onChange={set('exam_end_date')} /></Field>
-            <Field label="Term closing / report-card publication opens"><Input type="date" value={form.term_closing_date || ''} onChange={set('term_closing_date')} /></Field>
-            <Field label="Mid-term break dates (comma-separated)"><Textarea rows={2} value={form.midterm_breaks || ''} onChange={set('midterm_breaks')} placeholder="2026-11-02 to 2026-11-06" /></Field>
-            <Field label="Holiday dates (comma-separated)"><Textarea rows={2} value={form.holidays || ''} onChange={set('holidays')} placeholder="2026-12-25, 2026-12-26" /></Field>
-          </div>
-
+        <div className="space-y-5">
+          <AcademicPeriodManager onCurrentPeriodChanged={refreshActivePeriod} />
+          <div className="surface p-5">
           <h3 className="mt-6 font-heading text-sm font-semibold">Score weights</h3>
           <p className="mt-1 text-xs text-muted-foreground">These weights define the columns on every result sheet and report card.</p>
           <div className="mt-3 grid grid-cols-2 gap-3">
@@ -346,6 +331,7 @@ export default function AdminSettings() {
             <Field label="Pass mark"><Input type="number" value={form.pass_mark} onChange={set('pass_mark')} /></Field>
           </div>
           <p className={`mt-2 text-xs ${total === 100 ? 'text-success' : 'text-warning'}`}>Weight total: {total} / 100</p>
+          </div>
         </div>
       </div>
 

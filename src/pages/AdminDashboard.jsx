@@ -17,8 +17,8 @@ export default function AdminDashboard() {
   useEffect(() => {
     (async () => {
       const settings = await getSchoolSettings();
-      const session = settings.session || '2025/2026';
-      const term = settings.term || 'First Term';
+      const session = settings.session || '';
+      const term = settings.term || '';
       const todayName = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'][new Date().getDay()];
 
       // Scoped queries: only this term's submitted sheets and today's lessons.

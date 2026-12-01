@@ -5,10 +5,10 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Image } from '@/components/ui/image';
-import { Loader2, Upload, UserCircle2, Mail, ShieldCheck } from 'lucide-react';
+import { Loader2, Upload, UserCircle2, Mail, ShieldCheck, IdCard, Printer } from 'lucide-react';
 
 // Shared by all portal roles. Email changes are verified independently by OTP.
-export default function ProfileSection({ student, profile, user, staffProfile, promotionHistory = [], onSaved }) {
+export default function ProfileSection({ student, settings, profile, user, staffProfile = null, promotionHistory = [], transferHistory = [], onSaved }) {
   const isStudent = !!student;
   const source = student || staffProfile || profile || {};
   const [form, setForm] = useState({
@@ -115,7 +115,30 @@ export default function ProfileSection({ student, profile, user, staffProfile, p
             <Field label="Address" value={form.address} onChange={(v) => set('address', v)} placeholder="House, street, town" />
           </div>
           {isStudent && <div className="space-y-3 rounded-lg bg-muted/50 p-4"><h3 className="text-sm font-semibold">School record</h3><div className="grid gap-2 text-xs sm:grid-cols-2"><p>Admission number: {student.admission_no || '—'}</p><p>Current class: {student.class_arm_name || student.level || '—'}</p><p>Track: {student.track || '—'}</p><p>Guardian: {student.guardian_name || '—'}</p><p>Guardian phone: {student.guardian_phone || '—'}</p><p>Guardian email: {student.guardian_email || '—'}</p></div><p className="text-[11px] text-muted-foreground">Class, admission number and guardian details are managed by the school office.</p></div>}
-          {isStudent && promotionHistory.length > 0 && <section className="space-y-2 border-t pt-4"><h3 className="text-sm font-semibold">Previous classes and promotion history</h3>{promotionHistory.map((record) => <div key={record.id} className="text-xs"><p>{record.from_class || 'New admission'} → {record.to_class}</p><p className="text-muted-foreground">{record.session_id} · {record.promotion_date}</p></div>)}</section>}
+          {isStudent && <section className="space-y-3 border-t pt-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div><h3 className="text-sm font-semibold">Student ID card</h3><p className="text-xs text-muted-foreground">Generate a print-ready card from your current school record.</p></div>
+              <Button type="button" variant="outline" size="sm" className="gap-2" onClick={() => window.print()}><Printer className="h-4 w-4" /> Generate / print ID card</Button>
+            </div>
+            <div id="student-id-card" className="surface flex min-h-44 max-w-md overflow-hidden rounded-xl border border-primary/30 bg-gradient-to-br from-primary/10 via-background to-background p-4 shadow-sm">
+              <style>{`@media print {
+                @page { size: 86mm 54mm; margin: 0; }
+                body * { visibility: hidden !important; }
+                #student-id-card, #student-id-card * { visibility: visible !important; }
+                #student-id-card { position: fixed !important; inset: 0 auto auto 0 !important; width: 86mm !important; height: 54mm !important; min-height: 0 !important; max-width: none !important; margin: 0 !important; border-radius: 0 !important; box-shadow: none !important; print-color-adjust: exact; -webkit-print-color-adjust: exact; }
+                #student-id-card .id-card-print-hide { display: none !important; }
+              }`}</style>
+              <div className="flex min-w-0 flex-1 flex-col justify-between">
+                <div className="flex items-center gap-2 text-primary"><IdCard className="h-5 w-5 shrink-0" /><div className="min-w-0"><p className="truncate text-[10px] font-semibold uppercase tracking-wider">{settings?.school_name || 'School ID'}</p><p className="text-[9px] text-muted-foreground">STUDENT IDENTIFICATION</p></div></div>
+                <div><p className="line-clamp-2 text-sm font-bold">{student.full_name || user?.full_name || 'Student'}</p><p className="mt-1 text-[10px] text-muted-foreground">Admission no. <span className="font-semibold text-foreground">{student.admission_no || 'Not assigned'}</span></p><p className="text-[10px] text-muted-foreground">Class <span className="font-semibold text-foreground">{student.class_arm_name || student.level || 'Not assigned'}</span></p></div>
+              </div>
+              <div className="ml-3 flex w-20 shrink-0 flex-col items-center justify-between">
+                <div className="h-20 w-16 overflow-hidden rounded-md border border-border bg-muted">{student.photo_url ? <Image src={student.photo_url} alt={`${student.full_name || 'Student'} ID photo`} className="h-full w-full" fittingType="fill" /> : <UserCircle2 className="h-full w-full p-3 text-muted-foreground" />}</div>
+                <p className="id-card-print-hide text-[8px] text-muted-foreground">Keep this card with you</p>
+              </div>
+            </div>
+          </section>}
+          {isStudent && (promotionHistory.length > 0 || transferHistory.length > 0) && <section className="space-y-2 border-t pt-4"><h3 className="text-sm font-semibold">Class history</h3>{promotionHistory.map((record) => <div key={`promotion-${record.id}`} className="rounded-md bg-muted/40 p-2 text-xs"><p><span className="font-medium">Promotion:</span> {record.from_class || 'New admission'} → {record.to_class}</p><p className="text-muted-foreground">{record.session_id} · {record.promotion_date}</p></div>)}{transferHistory.map((record) => <div key={`transfer-${record.id}`} className="rounded-md bg-muted/40 p-2 text-xs"><p><span className="font-medium">Transfer:</span> {record.from_class || 'Previous class'} → {record.to_class}</p><p className="text-muted-foreground">{record.transfer_date}{record.reason ? ` · ${record.reason}` : ''}</p></div>)}</section>}
           <div className="flex items-center gap-3"><Button onClick={save} disabled={saving}>{saving && <Loader2 className="mr-2 h-4 w-4 animate-spin" />} Save changes</Button>{saved && <span className="text-xs text-success">Profile updated</span>}</div>
         </section>
         <section className="surface space-y-3 p-5">

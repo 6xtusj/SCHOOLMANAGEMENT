@@ -32,10 +32,10 @@ async function request(path, options = {}) {
     if (response.status === 401 && !path.startsWith('/auth/')) {
       window.dispatchEvent(new Event('school:session-expired'));
     }
-    const error = new Error(data?.error || `Request failed (${response.status})`);
-    error.status = response.status;
-    error.data = data;
-    throw error;
+    throw Object.assign(new Error(data?.error || `Request failed (${response.status})`), {
+      status: response.status,
+      data,
+    });
   }
   return data;
 }
@@ -57,6 +57,7 @@ const entityNames = ['Assignment','Attendance','CalendarEvent','ClassArm','FeeIt
 const entities = Object.fromEntries(entityNames.map((name) => [name, entity(name)]));
 const auth = {
   me: () => request('/auth/me'),
+  switchPortalRole: (role) => request('/auth/portal-role', { method: 'POST', body: JSON.stringify({ role }) }),
   isAuthenticated: async () => { try { await request('/auth/me'); return true; } catch { return false; } },
   loginViaEmailPassword: (email, password) => request('/auth/login', { method: 'POST', body: JSON.stringify({ email, password }) }),
   register: (payload) => request('/auth/register', { method: 'POST', body: JSON.stringify(payload) }),
@@ -73,8 +74,27 @@ const auth = {
 const base44 = {
   auth,
   entities,
+  parent: { children: () => request('/parent/children') },
   classArms: {
     reassignAndDelete: (id, targetClassArmId) => request(`/class-arms/${encodeURIComponent(id)}/reassign-delete`, { method: 'POST', body: JSON.stringify({ target_class_arm_id: targetClassArmId }) }),
+  },
+  academics: {
+    sessions: () => request('/academic/sessions'),
+    createSession: (payload) => request('/academic/sessions', { method: 'POST', body: JSON.stringify(payload) }),
+    updateSession: (id, payload) => request(`/academic/sessions/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(payload) }),
+    createTerm: (sessionId, payload) => request(`/academic/sessions/${encodeURIComponent(sessionId)}/terms`, { method: 'POST', body: JSON.stringify(payload) }),
+    updateTerm: (id, payload) => request(`/academic/terms/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(payload) }),
+    activateTerm: (id) => request(`/academic/terms/${encodeURIComponent(id)}/activate`, { method: 'POST', body: JSON.stringify({}) }),
+    updateTermStatus: (id, status) => request(`/academic/terms/${encodeURIComponent(id)}/status`, { method: 'POST', body: JSON.stringify({ status }) }),
+  },
+  payments: {
+    paystackStatus: () => request('/payments/paystack/status'),
+    bursaryPaystackConfig: () => request('/bursary/paystack/config'),
+    bursaryPaystackTransactions: (options = {}) => request(`/bursary/paystack/transactions?${qs(options)}`),
+    updateBursaryPaystackConfig: (secretKey) => request('/bursary/paystack/config', { method: 'PUT', body: JSON.stringify({ secret_key: secretKey }) }),
+    removeBursaryPaystackConfig: () => request('/bursary/paystack/config', { method: 'DELETE' }),
+    initializePaystack: (payload) => request('/payments/paystack/initialize', { method: 'POST', body: JSON.stringify(payload) }),
+    reconcileBursaryPaystackTransaction: (reference) => request(`/bursary/paystack/transactions/${encodeURIComponent(reference)}/reconcile`, { method: 'POST' }),
   },
   app: { getPublicSettings: () => request('/app/settings') },
   users: { inviteUser: (email, role = 'user') => request('/users/invite', { method: 'POST', body: JSON.stringify({ email, role }) }), resendInvite: (id) => request(`/users/${encodeURIComponent(id)}/resend-invite`, { method: 'POST' }), deleteAccount: (id) => request(`/users/${encodeURIComponent(id)}`, { method: 'DELETE' }) },

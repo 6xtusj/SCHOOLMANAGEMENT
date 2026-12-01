@@ -9,7 +9,7 @@ const listeners = new Set();
 export function getSchoolSettings(force = false) {
   if (!cache || force || Date.now() - cachedAt > TTL) {
     cachedAt = Date.now();
-    cache = base44.entities.SchoolSettings.list({ limit: 1 })
+    cache = base44.entities.SchoolSettings.list({ sort: '-updated_date', limit: 1 })
       .then((res) => items(res)[0] || {})
       .catch(() => ({}));
   }

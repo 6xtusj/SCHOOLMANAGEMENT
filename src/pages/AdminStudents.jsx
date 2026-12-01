@@ -24,6 +24,8 @@ export default function AdminStudents() {
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
   const [levelFilter, setLevelFilter] = useState('all');
+  const [classFilter, setClassFilter] = useState('all');
+  const [statusFilter, setStatusFilter] = useState('all');
   const [open, setOpen] = useState(false);
   const [editing, setEditing] = useState(null);
   const [form, setForm] = useState(blank);
@@ -45,11 +47,13 @@ export default function AdminStudents() {
     const term = search.trim().toLowerCase();
     return students.filter((s) => {
       const matchesLevel = levelFilter === 'all' || s.level === levelFilter;
+      const matchesClass = classFilter === 'all' || s.class_arm_id === classFilter;
+      const matchesStatus = statusFilter === 'all' || s.status === statusFilter;
       const matchesTerm = !term ||
-        [s.full_name, s.admission_no, s.guardian_name, s.guardian_phone].some((v) => (v || '').toLowerCase().includes(term));
-      return matchesLevel && matchesTerm;
+        [s.full_name, s.admission_no, s.guardian_name, s.guardian_phone, s.guardian_email, s.user_email, s.student_email].some((v) => String(v || '').toLowerCase().includes(term));
+      return matchesLevel && matchesClass && matchesStatus && matchesTerm;
     });
-  }, [students, search, levelFilter]);
+  }, [students, search, levelFilter, classFilter, statusFilter]);
 
   const openNew = () => {
     setEditing(null);
@@ -113,10 +117,10 @@ export default function AdminStudents() {
         }
       />
 
-      <div className="mb-4 flex flex-col gap-2 sm:flex-row">
+      <div className="mb-4 flex flex-col gap-2 xl:flex-row">
         <div className="relative flex-1">
           <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
-          <Input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search name, admission number or guardian" className="pl-9" />
+          <Input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search name, admission number, email or guardian" className="pl-9" />
         </div>
         <Select value={levelFilter} onValueChange={setLevelFilter}>
           <SelectTrigger className="w-full sm:w-44"><SelectValue placeholder="All levels" /></SelectTrigger>
@@ -124,6 +128,14 @@ export default function AdminStudents() {
             <SelectItem value="all">All levels</SelectItem>
             {LEVELS.map((l) => <SelectItem key={l} value={l}>{l}</SelectItem>)}
           </SelectContent>
+        </Select>
+        <Select value={classFilter} onValueChange={setClassFilter}>
+          <SelectTrigger className="w-full sm:w-48"><SelectValue placeholder="All class arms" /></SelectTrigger>
+          <SelectContent><SelectItem value="all">All class arms</SelectItem>{arms.map((a) => <SelectItem key={a.id} value={a.id}>{a.display_name}</SelectItem>)}</SelectContent>
+        </Select>
+        <Select value={statusFilter} onValueChange={setStatusFilter}>
+          <SelectTrigger className="w-full sm:w-40"><SelectValue placeholder="All statuses" /></SelectTrigger>
+          <SelectContent><SelectItem value="all">All statuses</SelectItem>{['Active', 'Graduated', 'Withdrawn', 'Suspended'].map((status) => <SelectItem key={status} value={status}>{status}</SelectItem>)}</SelectContent>
         </Select>
       </div>
 

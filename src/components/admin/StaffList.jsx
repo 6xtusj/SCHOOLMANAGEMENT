@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { base44 } from '@/api/base44Client';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -6,13 +6,27 @@ import { Label } from '@/components/ui/label';
 import { Badge } from '@/components/ui/badge';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { useToast } from '@/components/ui/use-toast';
-import { Plus, Trash2, Mail, Loader2 } from 'lucide-react';
+import { Plus, Trash2, Mail, Loader2, Search } from 'lucide-react';
 
 export default function StaffList({ staff, reload }) {
   const { toast } = useToast();
   const [form, setForm] = useState({ full_name: '', email: '', phone: '', role: 'teacher', employment_date: '' });
   const [saving, setSaving] = useState(false);
   const [inviting, setInviting] = useState(null);
+  const [search, setSearch] = useState('');
+  const [roleFilter, setRoleFilter] = useState('all');
+  const [statusFilter, setStatusFilter] = useState('all');
+  const roles = [...new Set(staff.map((member) => member.role).filter(Boolean))].sort();
+  const filteredStaff = useMemo(() => {
+    const term = search.trim().toLowerCase();
+    return staff.filter((member) => {
+      const matchesTerm = !term || [member.full_name, member.email, member.phone, member.role, member.employment_date]
+        .some((value) => String(value || '').toLowerCase().includes(term));
+      const matchesRole = roleFilter === 'all' || member.role === roleFilter;
+      const matchesStatus = statusFilter === 'all' || (statusFilter === 'active' ? member.active !== false : member.active === false);
+      return matchesTerm && matchesRole && matchesStatus;
+    });
+  }, [staff, search, roleFilter, statusFilter]);
 
   const add = async () => {
     if (!form.full_name.trim()) return;
@@ -52,6 +66,20 @@ export default function StaffList({ staff, reload }) {
   return (
     <div className="grid gap-6 lg:grid-cols-[1fr_320px]">
       <div className="surface overflow-hidden">
+        <div className="grid gap-2 border-b border-border/60 p-4 sm:grid-cols-[1fr_160px_140px]">
+          <div className="relative">
+            <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+            <Input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search staff name, email or phone" className="pl-9" />
+          </div>
+          <Select value={roleFilter} onValueChange={setRoleFilter}>
+            <SelectTrigger><SelectValue placeholder="All roles" /></SelectTrigger>
+            <SelectContent><SelectItem value="all">All roles</SelectItem>{roles.map((role) => <SelectItem key={role} value={role}>{role}</SelectItem>)}</SelectContent>
+          </Select>
+          <Select value={statusFilter} onValueChange={setStatusFilter}>
+            <SelectTrigger><SelectValue placeholder="All statuses" /></SelectTrigger>
+            <SelectContent><SelectItem value="all">All statuses</SelectItem><SelectItem value="active">Active</SelectItem><SelectItem value="inactive">Inactive</SelectItem></SelectContent>
+          </Select>
+        </div>
         <div className="overflow-x-auto">
           <table className="w-full text-sm">
             <thead>
@@ -63,7 +91,7 @@ export default function StaffList({ staff, reload }) {
               </tr>
             </thead>
             <tbody>
-              {staff.map((m) => (
+              {filteredStaff.map((m) => (
                 <tr key={m.id} className="border-b border-border/60 last:border-0">
                   <td className="px-4 py-3 font-medium">{m.full_name}</td>
                   <td className="px-4 py-3 text-xs text-muted-foreground">
@@ -89,8 +117,8 @@ export default function StaffList({ staff, reload }) {
                   </td>
                 </tr>
               ))}
-              {!staff.length && (
-                <tr><td colSpan={4} className="px-4 py-8 text-center text-sm text-muted-foreground">No staff yet — add your first teacher.</td></tr>
+              {!filteredStaff.length && (
+                <tr><td colSpan={4} className="px-4 py-8 text-center text-sm text-muted-foreground">{staff.length ? 'No staff match the current search and filters.' : 'No staff yet — add your first teacher.'}</td></tr>
               )}
             </tbody>
           </table>

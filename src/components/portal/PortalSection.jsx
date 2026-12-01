@@ -32,7 +32,7 @@ export const SECTIONS = {
 };
 
 export default function PortalSection({ section, ctx }) {
-  const { student, settings, results, archiveReports, workflowTimetable, promotionHistory, attendance, payments, fees, timetable, notices, resources, events, documents, requests, loans, books, profile, user, reload, reloadProfile } = ctx;
+  const { student, settings, results, archiveReports, workflowTimetable, promotionHistory, transferHistory, attendance, payments, fees, timetable, notices, resources, events, documents, requests, loans, books, profile, user, reload, reloadProfile } = ctx;
 
   switch (section) {
     case 'subjects':
@@ -42,7 +42,7 @@ export default function PortalSection({ section, ctx }) {
     case 'attendance':
       return <AttendanceSection attendance={attendance} />;
     case 'timetable':
-      return <TimetableSection student={student} timetable={timetable} workflowTimetable={workflowTimetable} />;
+      return <TimetableSection student={student} timetable={timetable} workflowTimetable={workflowTimetable} settings={settings} />;
     case 'calendar':
       return <CalendarSection events={events} />;
     case 'notices':
@@ -60,7 +60,7 @@ export default function PortalSection({ section, ctx }) {
     case 'notifications':
       return <NotificationsSection />;
     case 'profile':
-      return <ProfileSection student={ctx.isLearner ? student : null} profile={profile} user={user} onSaved={reload} />;
+      return <ProfileSection student={ctx.isLearner ? student : null} settings={settings} profile={profile} user={user} promotionHistory={promotionHistory} transferHistory={transferHistory} onSaved={reload} />;
     default:
       return (
         <StudentWorkspace

@@ -7,8 +7,9 @@ import { getSchoolSettings } from '@/lib/schoolSettings';
 export async function loadLearnerData(student) {
   const workflowTimetableRequest = fetch('/api/workflows/timetable', { credentials: 'include' }).then(async (r) => { const d = await r.json().catch(() => []); if (!r.ok) throw new Error(d.error || 'Could not load session timetable.'); return d; });
   const promotionRequest = fetch('/api/workflows/promotions/mine', { credentials: 'include' }).then(async (r) => { const d = await r.json().catch(() => []); if (!r.ok) throw new Error(d.error || 'Could not load promotion history.'); return d; });
+  const transferRequest = fetch('/api/workflows/transfers/mine', { credentials: 'include' }).then(async (r) => { const d = await r.json().catch(() => []); if (!r.ok) throw new Error(d.error || 'Could not load transfer history.'); return d; });
   const archiveRequest = fetch(`/api/report-cards/archive?student_id=${encodeURIComponent(student.id)}`, { credentials: 'include' }).then(async (r) => { const d = await r.json().catch(() => []); if (!r.ok) throw new Error(d.error || 'Could not load archived report cards.'); return d; });
-  const [cfg, results, attendance, payments, fees, timetable, notices, resources, events, documents, requests, loans, books, profiles, archiveReports, workflowTimetable, promotionHistory] = await Promise.all([
+  const [cfg, results, attendance, payments, fees, timetable, notices, resources, events, documents, requests, loans, books, profiles, archiveReports, workflowTimetable, promotionHistory, transferHistory] = await Promise.all([
     getSchoolSettings(),
     base44.entities.Result.filter({ student_id: student.id, status: 'published' }, { limit: 200 }),
     base44.entities.Attendance.filter({ student_id: student.id }, { limit: 400 }),
@@ -26,6 +27,7 @@ export async function loadLearnerData(student) {
     archiveRequest,
     workflowTimetableRequest,
     promotionRequest,
+    transferRequest,
   ]);
 
   const settings = cfg;
@@ -34,6 +36,7 @@ export async function loadLearnerData(student) {
     results: items(results).filter((r) => (!settings.session || r.session === settings.session) && (!settings.term || r.term === settings.term)),
     archiveReports: Array.isArray(archiveReports) ? archiveReports : [],
     promotionHistory: Array.isArray(promotionHistory) ? promotionHistory : [],
+    transferHistory: Array.isArray(transferHistory) ? transferHistory : [],
     attendance: items(attendance),
     payments: items(payments),
     fees: items(fees),

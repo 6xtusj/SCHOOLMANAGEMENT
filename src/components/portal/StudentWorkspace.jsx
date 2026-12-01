@@ -50,7 +50,7 @@ export default function StudentWorkspace({
       <section className="grid gap-4 lg:grid-cols-2">
         <div>
           <SectionTitle icon={CalendarDays} title="Timetable" subtitle={student.class_arm_name} />
-          <TimetableGrid entries={timetable} />
+          <TimetableGrid entries={timetable} settings={settings} />
         </div>
         <div>
           <SectionTitle icon={BookOpen} title="Attendance" subtitle="This session" />

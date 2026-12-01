@@ -22,6 +22,8 @@ export default function FeeReceiptSubmission({ student, settings, fees = [] }) {
   const [file, setFile] = useState(null);
   const [busy, setBusy] = useState(false);
   const [onlineBusy, setOnlineBusy] = useState(false);
+  const [paystackConfigured, setPaystackConfigured] = useState(false);
+  const [paystackStatusError, setPaystackStatusError] = useState('');
   const [message, setMessage] = useState('');
 
   const load = async () => {
@@ -43,12 +45,29 @@ export default function FeeReceiptSubmission({ student, settings, fees = [] }) {
     }
   }, [student?.id, settings?.session, settings?.term]);
   useEffect(() => { setAmountInput(''); }, [student?.id, settings?.session, settings?.term]);
+  useEffect(() => {
+    let active = true;
+    base44.payments.paystackStatus()
+      .then((status) => {
+        if (active) {
+          setPaystackConfigured(status.configured === true);
+          setPaystackStatusError('');
+        }
+      })
+      .catch((statusError) => {
+        if (active) {
+          setPaystackConfigured(false);
+          setPaystackStatusError(statusError.message || 'Online payment availability could not be checked.');
+        }
+      });
+    return () => { active = false; };
+  }, []);
 
   const payOnline = async () => {
     if (!student?.id || !(amount > 0) || !feeKey) return;
     setOnlineBusy(true); setMessage('Connecting securely to Paystack…');
     try {
-      const result = await call('/api/payments/paystack/initialize', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ student_id: student.id, fee_id: feeKey, amount: amountToSubmit, session: settings?.session, term: settings?.term, callback_path: window.location.pathname }) });
+      const result = await base44.payments.initializePaystack({ student_id: student.id, fee_id: feeKey, amount: amountToSubmit, session: settings?.session, term: settings?.term, callback_path: window.location.pathname });
       if (!result.authorization_url) throw new Error('Paystack did not return a checkout link.');
       window.location.assign(result.authorization_url);
     } catch (error) { setMessage(error.message); setOnlineBusy(false); }
@@ -98,6 +117,7 @@ export default function FeeReceiptSubmission({ student, settings, fees = [] }) {
   return <section className="surface space-y-3 p-4">
     <div><h2 className="font-heading text-sm font-semibold">Submit a bank receipt</h2><p className="mt-1 text-xs text-muted-foreground">{student?.full_name || 'Student'} · {student?.admission_no || 'No admission number'} · {student?.class_arm_name || student?.level || 'Class not set'}. Payments remain pending until approval.</p></div>
     {message && <p role="status" className="text-xs text-muted-foreground">{message}</p>}
+    {paystackStatusError && <p role="alert" className="text-xs text-destructive">Online payments are unavailable: {paystackStatusError}</p>}
     <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
       <select aria-label="Fee to pay" className="h-10 rounded-md border border-input bg-background px-3 text-sm" value={feeKey} onChange={(event) => { setFeeKey(event.target.value); setAmountInput(''); }}>
         {schoolFeeItems.length > 0 && <option value="school_fees">School fees · ₦{schoolFeeItems.reduce((sum, fee) => sum + (Number(fee.amount) || 0), 0).toLocaleString()}</option>}
@@ -110,7 +130,7 @@ export default function FeeReceiptSubmission({ student, settings, fees = [] }) {
       <Input type="file" accept="image/*,.pdf" onChange={(event) => setFile(event.target.files?.[0] || null)} aria-label="Bank receipt file" />
     </div>
     {feeKey === 'school_fees' && schoolFeeItems.length > 0 && <p className="text-xs text-muted-foreground">Includes: {schoolFeeItems.map((fee) => fee.name).join(', ')}. {installmentsAllowed ? 'Bursary has enabled installments for all school-fee components.' : 'The configured balance must be paid in full.'}</p>}
-    <div className="flex flex-wrap gap-2"><Button size="sm" onClick={payOnline} disabled={onlineBusy || busy || !student?.id || !(Number(amountToSubmit) > 0) || Number(amountToSubmit) > amount || alreadySubmitted}>{onlineBusy ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : null}Pay online with Paystack</Button><Button size="sm" variant="outline" disabled={busy || onlineBusy || !student?.id || !(amount > 0) || !(Number(amountToSubmit) > 0) || Number(amountToSubmit) > amount || !file || alreadySubmitted} onClick={submit}>{busy ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Upload className="mr-2 h-4 w-4" />}{alreadySubmitted ? `${selectedFeeName} submitted for this term` : 'Submit bank transfer receipt'}</Button></div>
+    <div className="flex flex-wrap gap-2">{paystackConfigured && <Button size="sm" onClick={payOnline} disabled={onlineBusy || busy || !student?.id || !(Number(amountToSubmit) > 0) || Number(amountToSubmit) > amount || alreadySubmitted}>{onlineBusy ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : null}Pay online with Paystack</Button>}<Button size="sm" variant="outline" disabled={busy || onlineBusy || !student?.id || !(amount > 0) || !(Number(amountToSubmit) > 0) || Number(amountToSubmit) > amount || !file || alreadySubmitted} onClick={submit}>{busy ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Upload className="mr-2 h-4 w-4" />}{alreadySubmitted ? `${selectedFeeName} submitted for this term` : 'Submit bank transfer receipt'}</Button></div>
     {visibleRows.length > 0 && <div className="space-y-2 border-t pt-3">{visibleRows.map((row) => <div key={row.id} className="flex flex-wrap items-center justify-between gap-2 text-sm"><span>{row.fee_name} · {row.paid_on} · ₦{Number(row.amount).toLocaleString()} · {row.reference || 'Bank transfer'}</span><Badge variant={row.status === 'approved' ? 'default' : row.status === 'rejected' ? 'destructive' : 'secondary'}>{row.status === 'pending' ? 'Pending bursary approval' : row.status}</Badge></div>)}</div>}
   </section>;
 }

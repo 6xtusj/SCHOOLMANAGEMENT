@@ -5,11 +5,10 @@ import PageHeader from '@/components/PageHeader';
 import EmptyState from '@/components/EmptyState';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
-import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
-import { items, sortArms, TERMS } from '@/lib/school';
+import { items, sortArms } from '@/lib/school';
 import { getSchoolSettings } from '@/lib/schoolSettings';
 import { CheckCircle2, Upload, ClipboardCheck, MessageSquare, Loader2 } from 'lucide-react';
 
@@ -23,7 +22,7 @@ const statusTone = {
 export default function AdminResults() {
   const [results, setResults] = useState([]);
   const [arms, setArms] = useState([]);
-  const [settings, setSettings] = useState({});
+  const [academicSessions, setAcademicSessions] = useState([]);
   const [session, setSession] = useState('');
   const [term, setTerm] = useState('');
   const [armId, setArmId] = useState('all');
@@ -40,20 +39,37 @@ export default function AdminResults() {
 
   useEffect(() => {
     (async () => {
-      const [cfg, a] = await Promise.all([
-        getSchoolSettings(),
-        base44.entities.ClassArm.list({ sort: 'order', limit: 200 }),
-      ]);
-      setSettings(cfg);
-      setSession(cfg.session || '2025/2026');
-      setTerm(cfg.term || 'First Term');
-      setArms(sortArms(items(a)));
+      try {
+        const [cfg, a, sessions] = await Promise.all([
+          getSchoolSettings(),
+          base44.entities.ClassArm.list({ sort: 'order', limit: 200 }),
+          base44.academics.sessions(),
+        ]);
+        const calendar = Array.isArray(sessions) ? sessions : [];
+        setAcademicSessions(calendar);
+        const currentSession = calendar.find((row) => row.name === cfg.session)
+          || calendar.find((row) => row.terms?.some((rowTerm) => rowTerm.is_active));
+        const currentTerm = currentSession?.terms?.find((rowTerm) => rowTerm.name === cfg.term)
+          || currentSession?.terms?.find((rowTerm) => rowTerm.is_active)
+          || currentSession?.terms?.[0];
+        setSession(currentSession?.name || '');
+        setTerm(currentTerm?.name || '');
+        setArms(sortArms(items(a)));
+      } catch (error) {
+        setNotice(error.message || 'Could not load academic sessions and terms.');
+        setLoading(false);
+      }
     })();
   }, []);
 
   const load = async () => {
-    if (!session || !term) return;
+    if (!session || !term) {
+      setResults([]);
+      setLoading(false);
+      return;
+    }
     setLoading(true);
+    setNotice('');
     const query = { session, term };
     if (armId !== 'all') query.class_arm_id = armId;
     const res = await base44.entities.Result.filter(query, { limit: 800 });
@@ -134,6 +150,8 @@ export default function AdminResults() {
   const archiveClasses = [...new Set(archiveAllRows.filter((row) => (!archiveSession || row.session_name === archiveSession) && (!archiveTerm || row.term_name === archiveTerm)).map((row) => row.class_arm_name).filter(Boolean))].sort();
   const archiveStudents = archiveAllRows.filter((row) => (!archiveSession || row.session_name === archiveSession) && (!archiveTerm || row.term_name === archiveTerm) && (!archiveClass || row.class_arm_name === archiveClass));
   const selectedArchiveRows = archiveStudents.filter((row) => !archiveStudent || row.student_id === archiveStudent);
+  const selectedAcademicSession = academicSessions.find((row) => row.name === session);
+  const academicTerms = selectedAcademicSession?.terms || [];
 
   return (
     <AppShell role="admin">
@@ -159,15 +177,27 @@ export default function AdminResults() {
       <div className="surface mb-5 flex flex-wrap items-end gap-3 p-4">
         <div className="space-y-1.5">
           <label className="text-[11px] uppercase tracking-wide text-muted-foreground">Session</label>
-          <Input value={session} onChange={(e) => setSession(e.target.value)} className="w-36" />
+          <Select value={session} onValueChange={(value) => {
+            const selected = academicSessions.find((row) => row.name === value);
+            setSession(value);
+            setTerm(selected?.terms?.find((row) => row.is_active)?.name || selected?.terms?.[0]?.name || '');
+          }}>
+            <SelectTrigger className="w-40"><SelectValue placeholder="Choose session" /></SelectTrigger>
+            <SelectContent>{academicSessions.map((row) => <SelectItem key={row.id} value={row.name}>{row.name}</SelectItem>)}</SelectContent>
+          </Select>
         </div>
         <div className="space-y-1.5">
           <label className="text-[11px] uppercase tracking-wide text-muted-foreground">Term</label>
-          <Select value={term} onValueChange={setTerm}>
-            <SelectTrigger className="w-40"><SelectValue /></SelectTrigger>
-            <SelectContent>{TERMS.map((t) => <SelectItem key={t} value={t}>{t}</SelectItem>)}</SelectContent>
+          <Select value={term} onValueChange={setTerm} disabled={!academicTerms.length}>
+            <SelectTrigger className="w-40"><SelectValue placeholder="Choose term" /></SelectTrigger>
+            <SelectContent>{academicTerms.map((row) => <SelectItem key={row.id} value={row.name}>{row.name}</SelectItem>)}</SelectContent>
           </Select>
         </div>
+        {!academicSessions.some((row) => row.terms?.some((termRow) => termRow.is_active)) && (
+          <p className="mb-4 rounded-md border border-warning/30 bg-warning/5 p-3 text-sm" role="status">
+            No current academic term is set. Create a session and terms in Admin Settings, then make the in-progress term current.
+          </p>
+        )}
         <div className="space-y-1.5">
           <label className="text-[11px] uppercase tracking-wide text-muted-foreground">Class arm</label>
           <Select value={armId} onValueChange={setArmId}>

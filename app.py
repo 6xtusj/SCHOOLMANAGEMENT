@@ -204,6 +204,23 @@ def _email_config_cipher():
     return Fernet(key)
 
 
+def _paystack_config_cipher():
+    key = urlsafe_b64encode(sha256((app.config['SECRET_KEY'] + '|paystack-config-v1').encode()).digest())
+    return Fernet(key)
+
+
+def _read_paystack_config():
+    with db() as c:
+        row = c.execute('SELECT secret_encrypted,key_mode,updated_at FROM paystack_config WHERE id=1').fetchone()
+    if not row:
+        return None
+    try:
+        secret = _paystack_config_cipher().decrypt(row['secret_encrypted'].encode()).decode()
+    except (InvalidToken, UnicodeDecodeError) as exc:
+        raise RuntimeError('Saved Paystack settings cannot be decrypted. Keep the same SECRET_KEY used when they were saved.') from exc
+    return {'secret_key': secret, 'key_mode': row['key_mode'], 'updated_at': row['updated_at']}
+
+
 def _read_email_provider_config():
     with db() as c:
         row = c.execute('SELECT config_encrypted FROM email_provider_config WHERE id=1').fetchone()
@@ -885,6 +902,7 @@ def migrate_schema(c):
     c.execute("CREATE TABLE IF NOT EXISTS optional_subject_limits (class_key TEXT PRIMARY KEY, mode TEXT NOT NULL CHECK(mode IN ('fixed','range')), min_count INTEGER NOT NULL, max_count INTEGER NOT NULL, updated_by TEXT NOT NULL, updated_at TEXT NOT NULL, CHECK(min_count >= 0 AND max_count >= min_count))")
     c.execute("CREATE INDEX IF NOT EXISTS idx_subject_change_selection ON subject_change_requests(selection_id,status)")
     c.execute("CREATE TABLE IF NOT EXISTS promotion_history (id TEXT PRIMARY KEY, student_id TEXT NOT NULL, student_name TEXT NOT NULL, admission_number TEXT, from_class TEXT, to_class TEXT NOT NULL, session_id TEXT NOT NULL, promotion_date TEXT NOT NULL, changed_by TEXT NOT NULL, created_at TEXT NOT NULL)")
+    c.execute("CREATE TABLE IF NOT EXISTS student_transfer_history (id TEXT PRIMARY KEY, student_id TEXT NOT NULL, student_name TEXT NOT NULL, admission_number TEXT, from_class TEXT, to_class TEXT NOT NULL, transfer_date TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '', changed_by TEXT NOT NULL, created_at TEXT NOT NULL)")
     c.execute("CREATE TABLE IF NOT EXISTS staff_attendance (id TEXT PRIMARY KEY, staff_id TEXT NOT NULL, staff_name TEXT NOT NULL, attendance_date TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('Present','Absent','Late','Excused')), arrival_time TEXT, session_id TEXT, term_id TEXT, recorded_by TEXT NOT NULL, created_at TEXT NOT NULL, UNIQUE(staff_id,attendance_date))")
     c.execute("CREATE TABLE IF NOT EXISTS syllabus_topics (id TEXT PRIMARY KEY, subject_id TEXT NOT NULL, class_key TEXT NOT NULL, session_id TEXT NOT NULL, term_id TEXT NOT NULL, title TEXT NOT NULL, notes TEXT DEFAULT '', status TEXT NOT NULL DEFAULT 'not_started' CHECK(status IN ('not_started','in_progress','completed')), created_by TEXT NOT NULL, reviewed_by TEXT, reviewed_at TEXT, created_at TEXT NOT NULL)")
     syllabus_columns={row['name'] for row in c.execute('PRAGMA table_info(syllabus_topics)').fetchall()}
@@ -1123,7 +1141,15 @@ def _available_portal_roles(conn, user):
         assigned = conn.execute("SELECT 1 FROM records WHERE entity='Assignment' AND lower(COALESCE(json_extract(data,'$.teacher_email'),''))=? LIMIT 1", (email,)).fetchone()
         if assigned:
             roles.append('teacher')
-    linked_child = conn.execute("SELECT 1 FROM records WHERE entity='Student' AND (lower(COALESCE(json_extract(data,'$.guardian_email'),''))=? OR lower(COALESCE(json_extract(data,'$.parent_email'),''))=? OR lower(COALESCE(json_extract(data,'$.guardian_email_2'),''))=? OR lower(COALESCE(json_extract(data,'$.parent_email_2'),''))=? OR lower(COALESCE(json_extract(data,'$.guardian_emails'),'')) LIKE ? OR lower(COALESCE(json_extract(data,'$.parent_emails'),'')) LIKE ?) LIMIT 1", (email,email,email,email,f'%{email}%',f'%{email}%')).fetchone()
+    linked_child = False
+    for row in conn.execute("SELECT data FROM records WHERE entity='Student'").fetchall():
+        try:
+            student_data = json.loads(row['data'])
+        except json.JSONDecodeError:
+            continue
+        if email in _student_guardian_emails(student_data):
+            linked_child = True
+            break
     if linked_child:
         roles.append('parent')
     # Keep only supported portal roles and retain their stable display order.
@@ -1250,7 +1276,119 @@ def _academic_date_error(data, *, session_start=None, session_end=None):
     if closing and start and closing < start: return 'The term-closing date cannot be before the term opens.'
     if closing and end and closing > end: return 'The term-closing date cannot be after the term ends.'
     if data.get('resumption_on') and end and data['resumption_on'] < end: return 'The resumption date must be on or after the term end date.'
+    if closing and exam_end and closing < exam_end: return 'The term-closing date cannot be before the examination end date.'
     return None
+
+
+ACADEMIC_TERM_NAMES = {
+    'first term': 'First Term',
+    'term 1': 'First Term',
+    '1st term': 'First Term',
+    'second term': 'Second Term',
+    'term 2': 'Second Term',
+    '2nd term': 'Second Term',
+    'third term': 'Third Term',
+    'term 3': 'Third Term',
+    '3rd term': 'Third Term',
+}
+
+
+def _academic_date_list_error(field, values, *, term_start=None, term_end=None):
+    if values is None:
+        return None
+    if not isinstance(values, list):
+        return f'{field.capitalize()} must be a list of dates.'
+    if any(not isinstance(value, str) or not _valid_iso_date(value) for value in values):
+        return f'Every {field} entry must be a valid date (YYYY-MM-DD).'
+    if term_start and any(value < term_start for value in values):
+        return f'Every {field} date must be on or after the term start date.'
+    if term_end and any(value > term_end for value in values):
+        return f'Every {field} date must be on or before the term end date.'
+    return None
+
+
+def _clear_active_school_term(conn, session):
+    row=conn.execute(
+        "SELECT id,data FROM records WHERE entity='SchoolSettings' ORDER BY updated_date DESC LIMIT 1"
+    ).fetchone()
+    if not row:
+        return
+    settings=json.loads(row['data'])
+    settings.update({
+        'session': session['name'],
+        'session_start_date': session['starts_on'] or '',
+        'session_end_date': session['ends_on'] or '',
+        'term': '',
+        'term_start_date': '',
+        'term_end_date': '',
+        'term_resumption_date': '',
+        'exam_start_date': '',
+        'exam_end_date': '',
+        'term_closing_date': '',
+        'midterm_breaks': '',
+        'holidays': '',
+    })
+    conn.execute(
+        'UPDATE records SET data=?,updated_date=? WHERE id=?',
+        (json.dumps(settings), now(), row['id']),
+    )
+
+
+def teacher_result_period_error(conn, data):
+    session_name=str(data.get('session') or '').strip()
+    term_name=str(data.get('term') or '').strip()
+    if not session_name or not term_name:
+        return 'The school has not set a current academic session and term.'
+    term=conn.execute(
+        'SELECT t.is_active,t.status FROM academic_terms t '
+        'JOIN academic_sessions s ON s.id=t.session_id WHERE s.name=? AND t.name=?',
+        (session_name,term_name),
+    ).fetchone()
+    if not term:
+        return 'Choose a session and term from the school academic calendar.'
+    if not term['is_active'] or term['status'] not in ('open','exams'):
+        return 'Teachers may enter or update results only for the current open or examination term.'
+    return None
+
+
+def _sync_active_school_period(conn, session, term):
+    """Keep legacy SchoolSettings consumers aligned with the active academic term."""
+    data = {
+        'session': session['name'],
+        'term': term['name'],
+        'session_start_date': session['starts_on'] or '',
+        'session_end_date': session['ends_on'] or '',
+        'term_start_date': term['starts_on'] or '',
+        'term_end_date': term['ends_on'] or '',
+        'term_resumption_date': term['resumption_on'] or '',
+        'exam_start_date': term['exam_starts_on'] or '',
+        'exam_end_date': term['exam_ends_on'] or '',
+        'term_closing_date': term['closing_on'] or '',
+        'midterm_breaks': ', '.join(json.loads(term['breaks_json'] or '[]')),
+        'holidays': ', '.join(json.loads(term['holidays_json'] or '[]')),
+    }
+    row = conn.execute(
+        "SELECT id,data FROM records WHERE entity='SchoolSettings' ORDER BY updated_date DESC LIMIT 1"
+    ).fetchone()
+    stamp = now()
+    if row:
+        settings = json.loads(row['data'])
+        settings.update(data)
+        conn.execute(
+            'UPDATE records SET data=?,updated_date=? WHERE id=?',
+            (json.dumps(settings), stamp, row['id']),
+        )
+    else:
+        settings=dict(data)
+        settings.update({
+            'ca_weight': 40, 'assignment_weight': 10, 'test_weight': 10,
+            'exam_weight': 40, 'pass_mark': 40, 'salary_payment_day': 25,
+        })
+        record_id = str(uuid.uuid4())
+        conn.execute(
+            'INSERT INTO records(id,entity,data,created_date,updated_date) VALUES(?,?,?,?,?)',
+            (record_id, 'SchoolSettings', json.dumps(settings), stamp, stamp),
+        )
 
 
 @app.get('/api/academic/sessions')
@@ -1260,6 +1398,7 @@ def academic_sessions_list():
         sessions=[dict(r) for r in c.execute('SELECT * FROM academic_sessions ORDER BY starts_on DESC').fetchall()]
         for row in sessions:
             row['terms']=[dict(t) for t in c.execute('SELECT * FROM academic_terms WHERE session_id=? ORDER BY starts_on', (row['id'],)).fetchall()]
+            row['is_current']=any(bool(term['is_active']) for term in row['terms'])
     return jsonify(sessions)
 
 
@@ -1339,16 +1478,58 @@ def notification_mark_all_read():
 def academic_session_create():
     body=request.get_json(silent=True) or {}; name=str(body.get('name','')).strip()
     if not name: return jsonify(error='Session name is required.'),400
+    if len(name) > 40: return jsonify(error='Session name must be 40 characters or fewer.'),400
     for field in ('starts_on','ends_on'):
-        if body.get(field) and not _valid_iso_date(body.get(field)): return jsonify(error=f'{field.replace("_", " ").capitalize()} must be a valid date (YYYY-MM-DD).'),400
-    if body.get('starts_on') and body.get('ends_on') and body['starts_on'] > body['ends_on']:
+        if not body.get(field): return jsonify(error='Enter both the academic session start and end dates.'),400
+        if not _valid_iso_date(body.get(field)): return jsonify(error=f'{field.replace("_", " ").capitalize()} must be a valid date (YYYY-MM-DD).'),400
+    if body['starts_on'] > body['ends_on']:
         return jsonify(error='The session start date cannot be after its end date.'),400
     sid=str(uuid.uuid4())
     try:
-        with db() as c: c.execute('INSERT INTO academic_sessions(id,name,starts_on,ends_on,created_by,created_at) VALUES(?,?,?,?,?,?)',(sid,name,body.get('starts_on'),body.get('ends_on'),current_user()['id'],now()))
+        with db() as c:
+            if c.execute('SELECT 1 FROM academic_sessions WHERE lower(name)=lower(?)',(name,)).fetchone():
+                return jsonify(error='That academic session already exists.'),409
+            overlap=c.execute(
+                'SELECT name FROM academic_sessions WHERE starts_on IS NOT NULL AND ends_on IS NOT NULL AND starts_on<=? AND ends_on>=?',
+                (body['ends_on'],body['starts_on']),
+            ).fetchone()
+            if overlap:
+                return jsonify(error=f'This session overlaps with {overlap["name"]}. Adjust the dates so academic sessions do not overlap.'),409
+            c.execute('INSERT INTO academic_sessions(id,name,starts_on,ends_on,created_by,created_at) VALUES(?,?,?,?,?,?)',(sid,name,body['starts_on'],body['ends_on'],current_user()['id'],now()))
     except integrity_errors(): return jsonify(error='That academic session already exists.'),409
     audit(current_user(),'academic_session_created','academic_session',sid,{'name':name,'starts_on':body.get('starts_on'),'ends_on':body.get('ends_on')})
     return jsonify(id=sid,name=name,starts_on=body.get('starts_on'),ends_on=body.get('ends_on')),201
+
+
+@app.patch('/api/academic/sessions/<sid>')
+@role_required('admin')
+def academic_session_update(sid):
+    body=request.get_json(silent=True) or {}
+    if set(body)-{'starts_on','ends_on'}:
+        return jsonify(error='Only academic session dates can be changed; the session name is permanent.'),400
+    for field in ('starts_on','ends_on'):
+        if not body.get(field): return jsonify(error='Enter both the academic session start and end dates.'),400
+        if not _valid_iso_date(body[field]): return jsonify(error=f'{field.replace("_", " ").capitalize()} must be a valid date (YYYY-MM-DD).'),400
+    if body['starts_on']>body['ends_on']: return jsonify(error='The session start date cannot be after its end date.'),400
+    with db() as c:
+        session=c.execute('SELECT * FROM academic_sessions WHERE id=?',(sid,)).fetchone()
+        if not session: return jsonify(error='Academic session not found.'),404
+        overlap=c.execute(
+            'SELECT name FROM academic_sessions WHERE id<>? AND starts_on IS NOT NULL AND ends_on IS NOT NULL AND starts_on<=? AND ends_on>=?',
+            (sid,body['ends_on'],body['starts_on']),
+        ).fetchone()
+        if overlap: return jsonify(error=f'This session overlaps with {overlap["name"]}. Adjust the dates so academic sessions do not overlap.'),409
+        out_of_bounds=c.execute(
+            'SELECT name FROM academic_terms WHERE session_id=? AND ((starts_on IS NOT NULL AND starts_on<?) OR (ends_on IS NOT NULL AND ends_on>?)) LIMIT 1',
+            (sid,body['starts_on'],body['ends_on']),
+        ).fetchone()
+        if out_of_bounds: return jsonify(error=f'The dates for {out_of_bounds["name"]} would fall outside this session.'),409
+        c.execute('UPDATE academic_sessions SET starts_on=?,ends_on=? WHERE id=?',(body['starts_on'],body['ends_on'],sid))
+        active_term=c.execute('SELECT * FROM academic_terms WHERE session_id=? AND is_active=1',(sid,)).fetchone()
+        if active_term:
+            _sync_active_school_period(c,{'name':session['name'],'starts_on':body['starts_on'],'ends_on':body['ends_on']},active_term)
+    audit(current_user(),'academic_session_dates_updated','academic_session',sid,{'starts_on':body['starts_on'],'ends_on':body['ends_on']})
+    return jsonify(ok=True,id=sid,starts_on=body['starts_on'],ends_on=body['ends_on'])
 
 
 @app.post('/api/academic/sessions/<sid>/terms')
@@ -1356,6 +1537,12 @@ def academic_session_create():
 def academic_term_create(sid):
     body=request.get_json(silent=True) or {}; name=str(body.get('name','')).strip()
     if not name: return jsonify(error='Term name is required.'),400
+    name=ACADEMIC_TERM_NAMES.get(re.sub(r'\s+',' ',name).casefold())
+    if not name: return jsonify(error='Choose First Term, Second Term, or Third Term.'),400
+    for field in ('starts_on','ends_on'):
+        if not body.get(field): return jsonify(error='Enter both the term start and end dates.'),400
+    if error:=_academic_date_list_error('breaks',body.get('breaks',[]),term_start=body.get('starts_on'),term_end=body.get('ends_on')): return jsonify(error=error),400
+    if error:=_academic_date_list_error('holidays',body.get('holidays',[]),term_start=body.get('starts_on'),term_end=body.get('ends_on')): return jsonify(error=error),400
     tid=str(uuid.uuid4())
     try:
         with db() as c:
@@ -1363,24 +1550,74 @@ def academic_term_create(sid):
             if not session_row: return jsonify(error='Academic session not found.'),404
             date_error=_academic_date_error(body,session_start=session_row['starts_on'],session_end=session_row['ends_on'])
             if date_error: return jsonify(error=date_error),400
-            if body.get('starts_on') and body.get('ends_on'):
-                overlap=c.execute("SELECT name FROM academic_terms WHERE session_id=? AND starts_on IS NOT NULL AND ends_on IS NOT NULL AND starts_on<=? AND ends_on>=?",(sid,body['ends_on'],body['starts_on'])).fetchone()
-                if overlap: return jsonify(error=f'This term overlaps with {overlap["name"]}. Adjust the dates so terms do not overlap.'),409
+            overlap=c.execute("SELECT name FROM academic_terms WHERE session_id=? AND starts_on IS NOT NULL AND ends_on IS NOT NULL AND starts_on<=? AND ends_on>=?",(sid,body['ends_on'],body['starts_on'])).fetchone()
+            if overlap: return jsonify(error=f'This term overlaps with {overlap["name"]}. Adjust the dates so terms do not overlap.'),409
+            existing=c.execute('SELECT 1 FROM academic_terms WHERE session_id=? AND lower(name)=lower(?)',(sid,name)).fetchone()
+            if existing: return jsonify(error=f'{name} already exists in this academic session.'),409
             c.execute('INSERT INTO academic_terms(id,session_id,name,starts_on,ends_on,resumption_on,exam_starts_on,exam_ends_on,closing_on,breaks_json,holidays_json,created_by,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',(tid,sid,name,body.get('starts_on'),body.get('ends_on'),body.get('resumption_on'),body.get('exam_starts_on'),body.get('exam_ends_on'),body.get('closing_on'),json.dumps(body.get('breaks',[])),json.dumps(body.get('holidays',[])),current_user()['id'],now()))
     except integrity_errors(): return jsonify(error='That term already exists in this session.'),409
     audit(current_user(),'academic_term_created','academic_term',tid,{'session_id':sid,'name':name,'starts_on':body.get('starts_on'),'ends_on':body.get('ends_on')})
     return jsonify(id=tid,session_id=sid,name=name,status='planned'),201
 
 
+@app.patch('/api/academic/terms/<tid>')
+@role_required('admin')
+def academic_term_update(tid):
+    body=request.get_json(silent=True) or {}
+    allowed={'starts_on','ends_on','resumption_on','exam_starts_on','exam_ends_on','closing_on','breaks','holidays'}
+    if set(body)-allowed: return jsonify(error='Only term dates, breaks, and holidays can be changed.'),400
+    if not body: return jsonify(error='Provide at least one term-calendar change.'),400
+    with db() as c:
+        row=c.execute('SELECT t.*,s.name AS session_name,s.starts_on AS session_starts_on,s.ends_on AS session_ends_on FROM academic_terms t JOIN academic_sessions s ON s.id=t.session_id WHERE t.id=?',(tid,)).fetchone()
+        if not row: return jsonify(error='Term not found.'),404
+        if row['status']=='finished': return jsonify(error='A finished term calendar cannot be changed.'),409
+        values={
+            'starts_on':row['starts_on'],'ends_on':row['ends_on'],'resumption_on':row['resumption_on'],
+            'exam_starts_on':row['exam_starts_on'],'exam_ends_on':row['exam_ends_on'],'closing_on':row['closing_on'],
+            'breaks':json.loads(row['breaks_json'] or '[]'),'holidays':json.loads(row['holidays_json'] or '[]'),
+        }
+        values.update(body)
+        if not values['starts_on'] or not values['ends_on']:
+            return jsonify(error='Enter both the term start and end dates.'),400
+        if error:=_academic_date_list_error('breaks',values['breaks'],term_start=values['starts_on'],term_end=values['ends_on']): return jsonify(error=error),400
+        if error:=_academic_date_list_error('holidays',values['holidays'],term_start=values['starts_on'],term_end=values['ends_on']): return jsonify(error=error),400
+        date_error=_academic_date_error(values,session_start=row['session_starts_on'],session_end=row['session_ends_on'])
+        if date_error: return jsonify(error=date_error),400
+        overlap=c.execute(
+            'SELECT name FROM academic_terms WHERE session_id=? AND id<>? AND starts_on IS NOT NULL AND ends_on IS NOT NULL AND starts_on<=? AND ends_on>=?',
+            (row['session_id'],tid,values['ends_on'],values['starts_on']),
+        ).fetchone()
+        if overlap: return jsonify(error=f'This term overlaps with {overlap["name"]}. Adjust the dates so terms do not overlap.'),409
+        c.execute(
+            'UPDATE academic_terms SET starts_on=?,ends_on=?,resumption_on=?,exam_starts_on=?,exam_ends_on=?,closing_on=?,breaks_json=?,holidays_json=? WHERE id=?',
+            (values['starts_on'],values['ends_on'],values['resumption_on'],values['exam_starts_on'],values['exam_ends_on'],values['closing_on'],json.dumps(values['breaks']),json.dumps(values['holidays']),tid),
+        )
+        if row['is_active']:
+            updated_term=dict(row)
+            updated_term.update({
+                'starts_on':values['starts_on'],'ends_on':values['ends_on'],'resumption_on':values['resumption_on'],
+                'exam_starts_on':values['exam_starts_on'],'exam_ends_on':values['exam_ends_on'],'closing_on':values['closing_on'],
+                'breaks_json':json.dumps(values['breaks']),'holidays_json':json.dumps(values['holidays']),
+            })
+            _sync_active_school_period(c,{'name':row['session_name'],'starts_on':row['session_starts_on'],'ends_on':row['session_ends_on']},updated_term)
+    audit(current_user(),'academic_term_calendar_updated','academic_term',tid,{'changed_fields':sorted(body)})
+    return jsonify(ok=True,id=tid)
+
+
 @app.post('/api/academic/terms/<tid>/activate')
 @role_required('admin')
 def academic_term_activate(tid):
     with db() as c:
-        term=c.execute('SELECT * FROM academic_terms WHERE id=?',(tid,)).fetchone()
+        term=c.execute('SELECT t.*,s.name AS session_name,s.starts_on AS session_starts_on,s.ends_on AS session_ends_on FROM academic_terms t JOIN academic_sessions s ON s.id=t.session_id WHERE t.id=?',(tid,)).fetchone()
         if not term: return jsonify(error='Term not found.'),404
         if term['status']=='finished': return jsonify(error='A finished term cannot be reactivated. Create an authorised correction workflow instead.'),409
         c.execute('UPDATE academic_terms SET is_active=0 WHERE is_active=1')
         c.execute("UPDATE academic_terms SET is_active=1,status=CASE WHEN status='planned' THEN 'open' ELSE status END WHERE id=?",(tid,))
+        active_term=dict(term)
+        active_term['status']='open' if term['status']=='planned' else term['status']
+        active_term['breaks_json']=term['breaks_json']
+        active_term['holidays_json']=term['holidays_json']
+        _sync_active_school_period(c,{'name':term['session_name'],'starts_on':term['session_starts_on'],'ends_on':term['session_ends_on']},active_term)
     audit(current_user(),'academic_term_activated','academic_term',tid,{'session_id':term['session_id']})
     return jsonify(ok=True,active_term_id=tid)
 
@@ -1398,8 +1635,14 @@ def academic_term_status_update(tid):
         if target=='open':
             c.execute('UPDATE academic_terms SET is_active=0 WHERE is_active=1')
             c.execute("UPDATE academic_terms SET status='open',is_active=1 WHERE id=?",(tid,))
+            session=c.execute('SELECT * FROM academic_sessions WHERE id=?',(term['session_id'],)).fetchone()
+            active_term=dict(term)
+            active_term['status']='open'
+            _sync_active_school_period(c,session,active_term)
         elif target=='finished':
             c.execute("UPDATE academic_terms SET status='finished',is_active=0 WHERE id=?",(tid,))
+            session=c.execute('SELECT * FROM academic_sessions WHERE id=?',(term['session_id'],)).fetchone()
+            _clear_active_school_term(c,session)
         else:
             c.execute('UPDATE academic_terms SET status=? WHERE id=?',(target,tid))
     audit(current_user(),'academic_term_stage_changed','academic_term',tid,{'from':current,'to':target})
@@ -1866,6 +2109,7 @@ def init_db():
         c.execute('CREATE INDEX IF NOT EXISTS idx_stored_files_created ON stored_files(created_at)')
         c.execute('INSERT OR IGNORE INTO schema_migrations(version,applied_at) VALUES(8,?)', (now(),))
         c.execute('CREATE TABLE IF NOT EXISTS email_provider_config (id INTEGER PRIMARY KEY CHECK(id=1), config_encrypted TEXT NOT NULL, updated_at TEXT NOT NULL, updated_by TEXT)')
+        c.execute("CREATE TABLE IF NOT EXISTS paystack_config (id INTEGER PRIMARY KEY CHECK(id=1), secret_encrypted TEXT NOT NULL, key_mode TEXT NOT NULL CHECK(key_mode IN ('test','live')), updated_at TEXT NOT NULL, updated_by TEXT NOT NULL)")
         _migrate_legacy_email_settings(c)
         c.execute('CREATE INDEX IF NOT EXISTS idx_auth_users_email_lower ON auth_users(lower(email))')
         c.execute("CREATE INDEX IF NOT EXISTS idx_portal_users_email ON records(entity, lower(json_extract(data,'$.email')))")
@@ -2127,16 +2371,49 @@ def _student_contact_emails(data):
     return set(values)
 
 
+def _student_identity_emails(data):
+    return {
+        str(data.get(field) or '').strip().lower()
+        for field in ('user_email', 'student_email')
+        if str(data.get(field) or '').strip()
+    }
+
+
+def _student_guardian_emails(data):
+    values = set()
+    for field in ('guardian_email', 'parent_email', 'guardian_email_2', 'parent_email_2'):
+        value = data.get(field)
+        if isinstance(value, str) and value.strip():
+            values.add(value.strip().lower())
+    for field in ('guardian_emails', 'parent_emails', 'guardian_contacts', 'guardians'):
+        value = data.get(field)
+        if isinstance(value, str):
+            values.update(item.strip().lower() for item in re.split(r'[,;\n]+', value) if item.strip())
+        elif isinstance(value, list):
+            for item in value:
+                email = item if isinstance(item, str) else (
+                    item.get('email') or item.get('guardian_email') or item.get('parent_email')
+                    if isinstance(item, dict) else ''
+                )
+                if isinstance(email, str) and email.strip():
+                    values.add(email.strip().lower())
+    return values
+
+
 def linked_students(user):
     email=str(user.get('email','')).strip().lower()
     if not email: return []
+    role = user.get('role')
+    if role not in ('student', 'parent'):
+        return []
     with db() as c:
         rows=c.execute("SELECT id,data FROM records WHERE entity='Student'").fetchall()
     linked=[]
     for row in rows:
         try: data=json.loads(row['data'])
-        except Exception: continue
-        if email in _student_contact_emails(data):
+        except json.JSONDecodeError: continue
+        matching_emails = _student_identity_emails(data) if role == 'student' else _student_guardian_emails(data)
+        if email in matching_emails:
             data['_record_id']=row['id']; linked.append(data)
     return linked
 
@@ -2325,9 +2602,12 @@ def can_read(user, entity, row):
         admissions={str(student.get('admission_no') or '').lower() for student in linked if student.get('admission_no')}
         return str(row.get('student_id') or '') in ids or str(row.get('admission_no') or '').lower() in admissions
     if entity=='Student' and role=='teacher': return teacher_has_class(user,row.get('class_arm_id') or row.get('class_arm_name'))
-    if entity=='Student' and role in ('student','parent'):
+    if entity=='Student' and role=='student':
         email=str(user.get('email','')).strip().lower()
-        return email in _student_contact_emails(row)
+        return email in _student_identity_emails(row)
+    if entity=='Student' and role=='parent':
+        email=str(user.get('email','')).strip().lower()
+        return email in _student_guardian_emails(row)
     if entity=='Attendance' and role=='teacher': return teacher_has_class(user,row.get('class_arm_id'),form_only=True)
     if entity=='Attendance' and role in ('student','parent'):
         linked=linked_students(user); ids={str(x.get('_record_id','')) for x in linked}
@@ -2504,7 +2784,9 @@ def sync_school_settings_period(conn, data, user):
     else:
         session_id=str(uuid.uuid4())
         conn.execute('INSERT INTO academic_sessions(id,name,starts_on,ends_on,created_by,created_at) VALUES(?,?,?,?,?,?)',(session_id,session_name,data.get('session_start_date') or None,data.get('session_end_date') or None,user['id'],stamp))
-    term_row=conn.execute('SELECT id FROM academic_terms WHERE session_id=? AND name=?',(session_id,term_name)).fetchone()
+    term_row=conn.execute('SELECT id,status FROM academic_terms WHERE session_id=? AND name=?',(session_id,term_name)).fetchone()
+    if term_row and term_row['status']=='finished':
+        return
     def date_list(value):
         if isinstance(value,list): return [str(x).strip() for x in value if str(x).strip()]
         return [part.strip() for part in re.split(r'[,;\n]+',str(value or '')) if part.strip()]
@@ -2892,6 +3174,15 @@ def auth_switch_portal_role():
     audit(user, 'portal_role_switched', 'auth_user', user['id'], {'from_role': user.get('role'), 'to_role': requested})
     return jsonify(ok=True, role=requested)
 
+@app.get('/api/parent/children')
+@login_required
+def parent_children():
+    user = current_user()
+    if user.get('role') != 'parent':
+        return jsonify(error='Switch to the Parent portal to view linked children.'), 403
+    children = linked_students(user)
+    return jsonify([dict(child, id=child.get('_record_id')) for child in children])
+
 @app.patch('/api/auth/me')
 @login_required
 def auth_update_me():
@@ -3152,7 +3443,8 @@ def entity_list(name):
         if key:
             if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]{0,63}',key):
                 return jsonify(error='Invalid sort field.'),400
-            order_sql=f" ORDER BY json_extract(data,'$.{key}') {'DESC' if reverse else 'ASC'}"
+            sort_column=key if key in ('created_date','updated_date') else f"json_extract(data,'$.{key}')"
+            order_sql=f" ORDER BY {sort_column} {'DESC' if reverse else 'ASC'}"
         try:
             paged=('page' in params or 'per_page' in params or 'offset' in params)
             if paged:
@@ -3193,6 +3485,183 @@ def entity_list(name):
     try: limit=max(1,min(int(params.get('limit',1000)),5000))
     except (TypeError,ValueError): limit=1000
     return jsonify(out[:limit])
+
+TIMETABLE_DAYS = {'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday'}
+TIMETABLE_SETTING_FIELDS = {
+    'school_opening_time', 'school_closing_time', 'lesson_duration_minutes',
+    'break_enabled', 'break_name', 'break_start_time', 'break_end_time',
+}
+
+
+def _time_minutes(value):
+    if not isinstance(value, str) or not re.fullmatch(r'\d{2}:\d{2}', value):
+        return None
+    try:
+        parsed = datetime.strptime(value, '%H:%M')
+    except ValueError:
+        return None
+    return parsed.hour * 60 + parsed.minute
+
+
+def _break_is_enabled(settings):
+    return settings.get('break_enabled') is True or str(settings.get('break_enabled') or '').strip().lower() in ('1', 'true', 'yes', 'on')
+
+
+def _timetable_config_error(settings):
+    opening = settings.get('school_opening_time')
+    closing = settings.get('school_closing_time')
+    if bool(opening) != bool(closing):
+        return 'Configure both school opening and closing times.'
+    opening_minutes = _time_minutes(opening) if opening else None
+    closing_minutes = _time_minutes(closing) if closing else None
+    if opening and opening_minutes is None:
+        return 'School opening time must use HH:MM format.'
+    if closing and closing_minutes is None:
+        return 'School closing time must use HH:MM format.'
+    if opening_minutes is not None and closing_minutes is not None and opening_minutes >= closing_minutes:
+        return 'School closing time must be after opening time.'
+    duration_value = settings.get('lesson_duration_minutes')
+    if duration_value not in (None, ''):
+        try:
+            duration = int(duration_value)
+        except (TypeError, ValueError):
+            return 'Lesson duration must be a whole number of minutes.'
+        if duration < 10 or duration > 240:
+            return 'Lesson duration must be between 10 and 240 minutes.'
+    break_start = settings.get('break_start_time')
+    break_end = settings.get('break_end_time')
+    if _break_is_enabled(settings):
+        if not break_start or not break_end:
+            return 'Set both break start and end times before enabling the school-wide break.'
+        break_start_minutes = _time_minutes(break_start)
+        break_end_minutes = _time_minutes(break_end)
+        if break_start_minutes is None or break_end_minutes is None or break_start_minutes >= break_end_minutes:
+            return 'Break times must be valid HH:MM values, with the end after the start.'
+        if opening_minutes is not None and (break_start_minutes < opening_minutes or break_end_minutes > closing_minutes):
+            return 'The school-wide break must fall within school opening and closing times.'
+    elif break_start or break_end:
+        if (break_start and _time_minutes(break_start) is None) or (break_end and _time_minutes(break_end) is None):
+            return 'Break times must use HH:MM format.'
+        if break_start and break_end and _time_minutes(break_start) >= _time_minutes(break_end):
+            return 'Break end time must be after break start time.'
+    return None
+
+
+def _timetable_lesson_config_error(settings, entry):
+    day = str(entry.get('day') or '').strip().lower()
+    if day not in TIMETABLE_DAYS:
+        return 'Choose a valid weekday for this lesson.'
+    start = _time_minutes(entry.get('start_time'))
+    end = _time_minutes(entry.get('end_time'))
+    if start is None or end is None or start >= end:
+        return 'Lesson start and end times must be valid HH:MM values, and the end must be after the start.'
+    opening = _time_minutes(settings.get('school_opening_time')) if settings.get('school_opening_time') else None
+    closing = _time_minutes(settings.get('school_closing_time')) if settings.get('school_closing_time') else None
+    if opening is not None and (start < opening or end > closing):
+        return 'Lessons must fall within the configured school opening and closing times.'
+    duration_value = settings.get('lesson_duration_minutes')
+    if duration_value not in (None, '') and end - start != int(duration_value):
+        return f'Lessons must be {int(duration_value)} minutes long to match the school timetable settings.'
+    if _break_is_enabled(settings):
+        break_start = _time_minutes(settings.get('break_start_time'))
+        break_end = _time_minutes(settings.get('break_end_time'))
+        if break_start is not None and break_end is not None and start < break_end and break_start < end:
+            return f'Lessons cannot overlap the school-wide break ({settings.get("break_name") or "Break"}).'
+    return None
+
+
+def _timetable_settings(conn):
+    row = conn.execute("SELECT data FROM records WHERE entity='SchoolSettings' ORDER BY updated_date DESC LIMIT 1").fetchone()
+    return json.loads(row['data']) if row else {}
+
+
+def _timetable_entry_error(conn, entry, exclude_id=None):
+    settings = _timetable_settings(conn)
+    config_error = _timetable_config_error(settings)
+    if config_error:
+        return config_error
+    lesson_error = _timetable_lesson_config_error(settings, entry)
+    if lesson_error:
+        return lesson_error
+    start = _time_minutes(entry.get('start_time'))
+    end = _time_minutes(entry.get('end_time'))
+    day = str(entry.get('day') or '').strip().lower()
+    class_keys = {str(entry.get(key) or '').strip().casefold() for key in ('class_arm_id', 'class_arm_name')}
+    class_keys.discard('')
+    teacher_email = str(entry.get('teacher_email') or '').strip().lower()
+    room = str(entry.get('room') or '').strip().casefold()
+    for row in conn.execute("SELECT id,data FROM records WHERE entity='TimetableEntry'").fetchall():
+        if exclude_id and row['id'] == exclude_id:
+            continue
+        existing = json.loads(row['data'])
+        if str(existing.get('day') or '').strip().lower() != day:
+            continue
+        old_start = _time_minutes(existing.get('start_time'))
+        old_end = _time_minutes(existing.get('end_time'))
+        if old_start is None or old_end is None or not (start < old_end and old_start < end):
+            continue
+        existing_classes = {str(existing.get(key) or '').strip().casefold() for key in ('class_arm_id', 'class_arm_name')}
+        existing_classes.discard('')
+        conflicts = []
+        if class_keys.intersection(existing_classes):
+            conflicts.append('class')
+        if teacher_email and teacher_email == str(existing.get('teacher_email') or '').strip().lower():
+            conflicts.append('teacher')
+        if room and room == str(existing.get('room') or '').strip().casefold():
+            conflicts.append('room')
+        if conflicts:
+            return f'Timetable conflict: this time overlaps another lesson for the same {", ".join(conflicts)}.'
+    return None
+
+
+def _timetable_existing_schedule_error(conn, settings):
+    config_error = _timetable_config_error(settings)
+    if config_error:
+        return config_error
+    for row in conn.execute("SELECT id,data FROM records WHERE entity='TimetableEntry'").fetchall():
+        lesson_error = _timetable_lesson_config_error(settings, json.loads(row['data']))
+        if lesson_error:
+            return f'Timetable settings cannot be saved because existing lesson {row["id"]} would be invalid: {lesson_error}'
+    return None
+
+
+def notify_timetable_entry_change(entry, action):
+    class_name = entry.get('class_arm_name') or entry.get('class_arm_id') or 'your class'
+    subject_name = entry.get('subject_name') or 'a lesson'
+    body = f'The {subject_name} timetable entry for {class_name} was {action}. Check the latest school timetable.'
+    notify_email(entry.get('teacher_email'), 'academics', 'Timetable updated', body)
+    class_keys = {str(entry.get(key) or '').strip().casefold() for key in ('class_arm_id', 'class_arm_name')}
+    class_keys.discard('')
+    with db() as conn:
+        students = conn.execute("SELECT id,data FROM records WHERE entity='Student'").fetchall()
+    recipients = set()
+    for row in students:
+        student = json.loads(row['data'])
+        student_keys = {str(student.get(key) or '').strip().casefold() for key in ('class_arm_id', 'class_arm_name', 'class_arm')}
+        if class_keys.intersection(student_keys):
+            recipients.update(_student_identity_emails(student))
+            recipients.update(_student_guardian_emails(student))
+    for email in recipients:
+        notify_email(email, 'academics', 'Class timetable updated', body)
+
+
+def notify_timetable_configuration_change():
+    with db() as conn:
+        entries = [json.loads(row['data']) for row in conn.execute("SELECT data FROM records WHERE entity='TimetableEntry'").fetchall()]
+        students = [json.loads(row['data']) for row in conn.execute("SELECT data FROM records WHERE entity='Student'").fetchall()]
+    recipients = set()
+    for entry in entries:
+        if entry.get('teacher_email'):
+            recipients.add(str(entry['teacher_email']).strip().lower())
+        class_keys = {str(entry.get(key) or '').strip().casefold() for key in ('class_arm_id', 'class_arm_name')}
+        class_keys.discard('')
+        for student in students:
+            student_keys = {str(student.get(key) or '').strip().casefold() for key in ('class_arm_id', 'class_arm_name', 'class_arm')}
+            if class_keys.intersection(student_keys):
+                recipients.update(_student_identity_emails(student))
+                recipients.update(_student_guardian_emails(student))
+    for email in recipients:
+        notify_email(email, 'academics', 'School timetable settings changed', 'School opening hours, lesson duration or break time changed. Check the latest school timetable.')
 
 @app.post('/api/entities/<name>/bulk')
 @login_required
@@ -3244,9 +3713,22 @@ def entity_bulk_create(name):
             if name == 'Result':
                 score_error=result_score_error(c,data)
                 if score_error: return jsonify(error=score_error),400
+                if user['role']=='teacher':
+                    period_error=teacher_result_period_error(c,data)
+                    if period_error: return jsonify(error=period_error),409
             if name == 'Payment':
                 fee_error=payment_fee_error(c,data)
                 if fee_error: return jsonify(error=fee_error),400
+            if name == 'TimetableEntry':
+                timetable_error = _timetable_entry_error(c, data)
+                if timetable_error:
+                    c.rollback()
+                    return jsonify(error=timetable_error),409
+            if name == 'SchoolSettings' and TIMETABLE_SETTING_FIELDS.intersection(data):
+                settings_error = _timetable_existing_schedule_error(c, data)
+                if settings_error:
+                    c.rollback()
+                    return jsonify(error=settings_error),400
             validation_error=validate_entity(name,data)
             if validation_error: return jsonify(error=validation_error),400
             rid=str(uuid.uuid4()); stamp=now(); c.execute('INSERT INTO records(id,entity,data,created_date,updated_date) VALUES(?,?,?,?,?)',(rid,name,json.dumps(data),stamp,stamp)); created.append(dict(data,id=rid,created_date=stamp,updated_date=stamp))
@@ -3259,6 +3741,8 @@ def entity_bulk_create(name):
             notify_payment_contacts(record)
         elif name == 'Notice':
             notify_notice_recipients(record)
+        elif name == 'TimetableEntry':
+            notify_timetable_entry_change(record, 'added')
     return jsonify(created),201
 
 @app.patch('/api/entities/<name>/bulk')
@@ -3301,12 +3785,25 @@ def entity_bulk_update(name):
                     patch['handled_by']=user.get('full_name') or user.get('email')
             old_status=data.get('status')
             data.update({k:v for k,v in patch.items() if k!='id'})
+            if name == 'TimetableEntry':
+                timetable_error = _timetable_entry_error(c, data, exclude_id=str(rid))
+                if timetable_error:
+                    c.rollback()
+                    return jsonify(error=timetable_error),409
+            if name == 'SchoolSettings' and TIMETABLE_SETTING_FIELDS.intersection(patch):
+                settings_error = _timetable_existing_schedule_error(c, data)
+                if settings_error:
+                    c.rollback()
+                    return jsonify(error=settings_error),400
             if name == 'ClassArm' and class_arm_exists(c,data,exclude_id=rid):
                 c.rollback()
                 return jsonify(error='That class arm or track already exists.'),409
             if name == 'Result':
                 score_error=result_score_error(c,data)
                 if score_error: return jsonify(error=score_error),400
+                if user['role']=='teacher':
+                    period_error=teacher_result_period_error(c,data)
+                    if period_error: return jsonify(error=period_error),409
             if name=='Result' and data.get('status')=='published': return jsonify(error='Report cards must be published through the authorised term-closing archive workflow.'),403
             if name=='Result' and user['role']=='teacher' and not teacher_assignment_allows(user,data,write=True): return jsonify(error='You may only edit results for your assigned subject and class.'),403
             if name=='Result' and user['role']=='teacher' and patch.get('status') not in (None,'submitted','correction'): return jsonify(error='Teachers cannot approve or publish results.'),403
@@ -3332,6 +3829,13 @@ def entity_bulk_update(name):
         elif name == 'User':
             notify_email(data.get('email'), 'operations', 'School portal account updated',
                          f'Your school portal account details were updated. Current role: {data.get("role", "unchanged")}.')
+    if name == 'TimetableEntry':
+        for record in updated:
+            notify_timetable_entry_change(record, 'updated')
+    if name == 'SchoolSettings' and set(TIMETABLE_SETTING_FIELDS).intersection(
+        key for patch in rows for key in patch if key != 'id'
+    ):
+        notify_timetable_configuration_change()
     return jsonify(updated)
 
 @app.post('/api/entities/<name>')
@@ -3392,9 +3896,18 @@ def entity_create(name):
         if name == 'Result':
             score_error=result_score_error(c,data)
             if score_error: return jsonify(error=score_error),400
+            if user['role']=='teacher':
+                period_error=teacher_result_period_error(c,data)
+                if period_error: return jsonify(error=period_error),409
         if name == 'Payment':
             fee_error=payment_fee_error(c,data)
             if fee_error: return jsonify(error=fee_error),400
+        if name == 'TimetableEntry':
+            timetable_error = _timetable_entry_error(c, data)
+            if timetable_error: return jsonify(error=timetable_error),409
+        if name == 'SchoolSettings' and TIMETABLE_SETTING_FIELDS.intersection(data):
+            settings_error = _timetable_existing_schedule_error(c, data)
+            if settings_error: return jsonify(error=settings_error),400
         if name == 'ClassArm' and class_arm_exists(c, data):
             return jsonify(error='That class arm or track already exists.'),409
         c.execute('INSERT INTO records(id,entity,data,created_date,updated_date) VALUES(?,?,?,?,?)',(rid,name,json.dumps(data),stamp,stamp))
@@ -3409,6 +3922,10 @@ def entity_create(name):
         notify_payment_contacts(data)
     elif name == 'Notice':
         notify_notice_recipients(data)
+    elif name == 'TimetableEntry':
+        notify_timetable_entry_change(dict(data, id=rid), 'added')
+    elif name == 'SchoolSettings' and set(TIMETABLE_SETTING_FIELDS).intersection(data):
+        notify_timetable_configuration_change()
     return jsonify(dict(data,id=rid,created_date=stamp,updated_date=stamp)),201
 
 
@@ -3433,7 +3950,11 @@ def resource_decision(rid):
 @role_required('admin')
 def class_arm_reassign_delete(rid):
     body=request.get_json(silent=True) or {}; target_id=str(body.get('target_class_arm_id') or '')
+    transfer_date = str(body.get('transfer_date') or datetime.now().date().isoformat())
+    reason = str(body.get('reason') or '').strip()
     if not target_id: return jsonify(error='Choose another class arm for the students.'),400
+    if not _valid_iso_date(transfer_date): return jsonify(error='Transfer date must be a valid date (YYYY-MM-DD).'),400
+    if len(reason) > 500: return jsonify(error='Transfer reason cannot exceed 500 characters.'),400
     with db() as c:
         source_row=c.execute("SELECT data FROM records WHERE id=? AND entity='ClassArm'",(rid,)).fetchone()
         target_row=c.execute("SELECT data FROM records WHERE id=? AND entity='ClassArm'",(target_id,)).fetchone()
@@ -3444,19 +3965,27 @@ def class_arm_reassign_delete(rid):
         if str(source.get('level','')).strip().casefold() != str(target.get('level','')).strip().casefold():
             return jsonify(error='Students can only be reassigned to another class arm in the same level.'),400
         student_rows=c.execute("SELECT id,data FROM records WHERE entity='Student'").fetchall()
-        reassigned=0
+        reassigned=0; transferred=[]
         for student_row in student_rows:
             student=json.loads(student_row['data'])
             belongs=(str(student.get('class_arm_id') or '') == rid
                      or str(student.get('class_arm_name') or '') == str(source.get('display_name') or '')
                      or str(student.get('class_arm') or '') == str(source.get('display_name') or ''))
             if not belongs: continue
+            from_class=str(student.get('class_arm_name') or student.get('class_arm') or student.get('class_arm_id') or source.get('display_name') or '')
+            to_class=str(target.get('display_name') or target_id)
+            transfer_id=str(uuid.uuid4()); stamp=now()
+            c.execute('INSERT INTO student_transfer_history(id,student_id,student_name,admission_number,from_class,to_class,transfer_date,reason,changed_by,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)',
+                      (transfer_id,student_row['id'],str(student.get('full_name') or ''),str(student.get('admission_no') or ''),from_class,to_class,transfer_date,reason,current_user()['id'],stamp))
             student.update(class_arm_id=target_id, class_arm_name=target.get('display_name') or '', level=target.get('level') or student.get('level',''), track=target.get('track') or '')
             if 'class_arm' in student: student['class_arm']=target.get('display_name') or ''
             c.execute('UPDATE records SET data=?,updated_date=? WHERE id=?',(json.dumps(student),now(),student_row['id']))
             reassigned+=1
+            transferred.append((student_row['id'], student, from_class, to_class))
         c.execute("DELETE FROM records WHERE id=? AND entity='ClassArm'",(rid,))
-    audit(current_user(),'class_arm_reassigned_and_deleted','ClassArm',rid,{'target_class_arm_id':target_id,'students_reassigned':reassigned})
+    audit(current_user(),'class_arm_reassigned_and_deleted','ClassArm',rid,{'target_class_arm_id':target_id,'students_reassigned':reassigned,'transfer_date':transfer_date,'reason':reason})
+    for student_id, student, from_class, to_class in transferred:
+        notify_student_contacts(student_id,'operations','Student class transfer recorded',f'{student.get("full_name") or "Your student"} was transferred from {from_class} to {to_class} on {transfer_date}.')
     return jsonify(ok=True,students_reassigned=reassigned)
 
 @app.patch('/api/entities/<name>/<rid>')
@@ -3489,11 +4018,20 @@ def entity_update(name,rid):
             correction_error=attendance_correction_error(data,patch)
             if correction_error: return jsonify(error=correction_error),403
         data.update(patch)
+        if name == 'TimetableEntry':
+            timetable_error = _timetable_entry_error(c, data, exclude_id=rid)
+            if timetable_error: return jsonify(error=timetable_error),409
+        if name == 'SchoolSettings' and TIMETABLE_SETTING_FIELDS.intersection(patch):
+            settings_error = _timetable_existing_schedule_error(c, data)
+            if settings_error: return jsonify(error=settings_error),400
         if name == 'ClassArm' and class_arm_exists(c,data,exclude_id=rid):
             return jsonify(error='That class arm or track already exists.'),409
         if name == 'Result':
             score_error=result_score_error(c,data)
             if score_error: return jsonify(error=score_error),400
+            if user['role']=='teacher':
+                period_error=teacher_result_period_error(c,data)
+                if period_error: return jsonify(error=period_error),409
         if name=='Result' and data.get('status')=='published': return jsonify(error='Report cards must be published through the authorised term-closing archive workflow.'),403
         if name=='Result' and user['role']=='teacher' and not teacher_assignment_allows(user,data,write=True): return jsonify(error='You may only edit results for your assigned subject and class.'),403
         if name=='Result' and user['role']=='teacher' and patch.get('status') not in (None,'submitted','correction'): return jsonify(error='Teachers cannot approve or publish results.'),403
@@ -3513,6 +4051,10 @@ def entity_update(name,rid):
     if name == 'User' and set(patch).intersection({'role','account_status'}):
         notify_email(data.get('email'), 'operations', 'School portal account updated',
                      f'Your school portal account details were updated. Current role: {data.get("role", "unchanged")}.')
+    if name == 'TimetableEntry':
+        notify_timetable_entry_change(dict(data, id=rid), 'updated')
+    if name == 'SchoolSettings' and set(TIMETABLE_SETTING_FIELDS).intersection(patch):
+        notify_timetable_configuration_change()
     return jsonify(dict(data,id=rid,created_date=old['created_date'],updated_date=now()))
 
 @app.delete('/api/entities/<name>/<rid>')
@@ -3525,8 +4067,9 @@ def entity_delete(name,rid):
     with db() as c:
         old=c.execute('SELECT data FROM records WHERE id=? AND entity=?',(rid,name)).fetchone()
         if not old: return jsonify(error='Record not found.'),404
+        old_data=json.loads(old['data'])
         if name == 'User':
-            email=str(json.loads(old['data']).get('email','')).lower()
+            email=str(old_data.get('email','')).lower()
             if not is_primary_admin_id(user['id'], c): return jsonify(error='Only the Primary Admin can permanently delete portal accounts.'),403
             if is_primary_admin_email(email, c): return jsonify(error='The primary school owner account cannot be deleted.'),403
             if email == current_user()['email'].lower(): return jsonify(error='You cannot delete the account currently signed in.'),400
@@ -3534,6 +4077,8 @@ def entity_delete(name,rid):
             c.execute('DELETE FROM invite_tokens WHERE record_id=?',(rid,))
         c.execute('DELETE FROM records WHERE id=? AND entity=?',(rid,name))
     audit(user,f'{name.lower()}_deleted',name,rid,{})
+    if name == 'TimetableEntry':
+        notify_timetable_entry_change(dict(old_data, id=rid), 'removed')
     return '',204
 
 @app.post('/api/users/invite')
@@ -3753,8 +4298,9 @@ def fee_payment_submission_decision(rid):
 
 
 def _paystack_request(path, payload=None):
-    secret=os.environ.get('PAYSTACK_SECRET_KEY','').strip()
-    if not secret: raise RuntimeError('Paystack is not configured. Set PAYSTACK_SECRET_KEY in the server environment.')
+    config = _read_paystack_config()
+    secret = config['secret_key'] if config else ''
+    if not secret: raise RuntimeError('Paystack is not configured. A Bursary user must set it up in the Bursary portal.')
     data=json.dumps(payload).encode() if payload is not None else None
     req=urllib.request.Request('https://api.paystack.co'+path,data=data,headers={'Authorization':'Bearer '+secret,'Content-Type':'application/json'},method='POST' if data is not None else 'GET')
     try:
@@ -3765,6 +4311,67 @@ def _paystack_request(path, payload=None):
         raise RuntimeError('Could not reach Paystack: '+str(exc))
     if not result.get('status'): raise RuntimeError(result.get('message') or 'Paystack did not accept the request.')
     return result.get('data') or {}
+
+
+@app.get('/api/payments/paystack/status')
+@login_required
+def paystack_status():
+    try:
+        config = _read_paystack_config()
+    except RuntimeError as exc:
+        return jsonify(error=str(exc)), 503
+    return jsonify(configured=bool(config and config.get('secret_key')))
+
+
+@app.get('/api/bursary/paystack/config')
+@role_required('bursar')
+def bursary_paystack_config():
+    try:
+        config = _read_paystack_config()
+    except RuntimeError as exc:
+        return jsonify(error=str(exc)), 503
+    return jsonify(
+        configured=bool(config),
+        mode=config['key_mode'] if config else None,
+        updated_at=config['updated_at'] if config else None,
+    )
+
+
+@app.put('/api/bursary/paystack/config')
+@role_required('bursar')
+def bursary_paystack_config_update():
+    body = request.get_json(silent=True) or {}
+    secret = body.get('secret_key')
+    if not isinstance(secret, str):
+        return jsonify(error='Enter a Paystack secret key.'), 400
+    secret = secret.strip()
+    match = re.fullmatch(r'sk_(test|live)_([A-Za-z0-9]{16,})', secret)
+    if not match:
+        return jsonify(error='Enter a valid Paystack test or live secret key.'), 400
+    mode = match.group(1)
+    encrypted = _paystack_config_cipher().encrypt(secret.encode()).decode()
+    stamp = now()
+    user = current_user()
+    with db() as c:
+        c.execute(
+            'INSERT INTO paystack_config(id,secret_encrypted,key_mode,updated_at,updated_by) VALUES(1,?,?,?,?) '
+            'ON CONFLICT(id) DO UPDATE SET secret_encrypted=excluded.secret_encrypted,key_mode=excluded.key_mode,updated_at=excluded.updated_at,updated_by=excluded.updated_by',
+            (encrypted, mode, stamp, user['id']),
+        )
+    audit(user, 'paystack_key_updated', 'payment_gateway', 'paystack', {'mode': mode})
+    return jsonify(ok=True, configured=True, mode=mode, updated_at=stamp)
+
+
+@app.delete('/api/bursary/paystack/config')
+@role_required('bursar')
+def bursary_paystack_config_delete():
+    with db() as c:
+        pending = c.execute("SELECT 1 FROM paystack_transactions WHERE status='pending' LIMIT 1").fetchone()
+        if pending:
+            return jsonify(error='Resolve pending Paystack payments before removing the key.'), 409
+        c.execute('DELETE FROM paystack_config WHERE id=1')
+    audit(current_user(), 'paystack_key_removed', 'payment_gateway', 'paystack')
+    return jsonify(ok=True, configured=False)
 
 
 def _paystack_fee_for_student(conn, student, fee_id, session_name, term_name):
@@ -3790,6 +4397,8 @@ def paystack_initialize():
     callback_path=str(body.get('callback_path') or '/')
     if not callback_path.startswith('/') or callback_path.startswith('//') or '\\' in callback_path: callback_path='/'
     try:
+        if not _read_paystack_config():
+            return jsonify(error='Paystack is not set up by the Bursary yet.'),503
         with db() as c:
             setting_row=c.execute("SELECT data FROM records WHERE entity='SchoolSettings' ORDER BY updated_date DESC LIMIT 1").fetchone()
             settings=json.loads(setting_row['data']) if setting_row else {}
@@ -3880,8 +4489,12 @@ def paystack_verify():
 
 @app.post('/api/payments/paystack/webhook')
 def paystack_webhook():
-    secret=os.environ.get('PAYSTACK_SECRET_KEY','').strip()
-    if not secret: return jsonify(error='Payment gateway is not configured.'),503
+    try:
+        config = _read_paystack_config()
+    except RuntimeError as exc:
+        return jsonify(error=str(exc)), 503
+    secret = config['secret_key'] if config else ''
+    if not secret: return jsonify(error='Payment gateway is not configured by the Bursary.'),503
     signature=request.headers.get('x-paystack-signature',''); expected=hmac.new(secret.encode(),request.get_data(),sha256).hexdigest()
     if not signature or not hmac.compare_digest(signature,expected): return jsonify(error='Invalid webhook signature.'),401
     event=request.get_json(silent=True) or {}
@@ -3891,6 +4504,89 @@ def paystack_webhook():
             result,error=_verify_paystack_reference(reference)
             if error: return jsonify(error=error[0]),error[1]
     return jsonify(ok=True)
+
+
+@app.get('/api/bursary/paystack/transactions')
+@role_required('bursar')
+def bursary_paystack_transactions():
+    status = str(request.args.get('status') or 'all').strip().lower()
+    query = str(request.args.get('query') or '').strip()
+    if status not in ('all', 'pending', 'success', 'failed'):
+        return jsonify(error='Choose a valid Paystack transaction status.'), 400
+    try:
+        limit = min(max(int(request.args.get('limit') or 100), 1), 200)
+    except (TypeError, ValueError):
+        return jsonify(error='Enter a valid transaction limit.'), 400
+    conditions = []
+    params = []
+    if status != 'all':
+        conditions.append('status=?')
+        params.append(status)
+    if query:
+        conditions.append('reference LIKE ?')
+        params.append('%' + query + '%')
+    sql = (
+        'SELECT id,reference,student_id,fee_id,fee_name,amount_kobo,session,term,status,'
+        'payment_record_id,created_at,verified_at FROM paystack_transactions'
+    )
+    if conditions:
+        sql += ' WHERE ' + ' AND '.join(conditions)
+    sql += ' ORDER BY created_at DESC LIMIT ?'
+    params.append(limit)
+    with db() as c:
+        rows = c.execute(sql, tuple(params)).fetchall()
+        transactions = []
+        for row in rows:
+            student_row = c.execute(
+                "SELECT data FROM records WHERE id=? AND entity='Student'",
+                (row['student_id'],),
+            ).fetchone()
+            student = json.loads(student_row['data']) if student_row else {}
+            transactions.append({
+                'id': row['id'],
+                'reference': row['reference'],
+                'student_id': row['student_id'],
+                'student_name': student.get('full_name') or '',
+                'admission_no': student.get('admission_no') or '',
+                'fee_id': row['fee_id'],
+                'fee_name': row['fee_name'],
+                'amount': int(row['amount_kobo']) / 100,
+                'session': row['session'],
+                'term': row['term'],
+                'status': row['status'],
+                'payment_record_id': row['payment_record_id'],
+                'created_at': row['created_at'],
+                'verified_at': row['verified_at'],
+            })
+    return jsonify(transactions=transactions)
+
+
+@app.post('/api/bursary/paystack/transactions/<reference>/reconcile')
+@role_required('bursar')
+def bursary_paystack_transaction_reconcile(reference):
+    result, error = _verify_paystack_reference(reference)
+    if error:
+        audit(
+            current_user(),
+            'paystack_reconciliation_failed',
+            'payment',
+            reference,
+            {'status_code': error[1]},
+        )
+        return jsonify(error=error[0]), error[1]
+    audit(
+        current_user(),
+        'paystack_reconciliation_completed',
+        'payment',
+        reference,
+        {'status': result['status'], 'payment_record_id': result.get('payment_record_id')},
+    )
+    return jsonify(
+        ok=True,
+        status=result['status'],
+        payment_record_id=result.get('payment_record_id'),
+        message='Paystack verified this payment and the ledger is up to date.',
+    )
 
 
 @app.get('/api/bursary/fee-status')
@@ -4176,6 +4872,25 @@ def workflow_promotions_list():
     out=[dict(r) for r in rows if user['role']!='teacher' or r['to_class'] in cls or r['from_class'] in cls]
     return jsonify(out)
 
+@app.get('/api/workflows/transfers/mine')
+@role_required('student','parent')
+def workflow_transfers_mine():
+    linked = linked_students(current_user())
+    ids = {str(student.get('_record_id') or student.get('id') or '') for student in linked}
+    admissions = {str(student.get('admission_no') or '') for student in linked if student.get('admission_no')}
+    with db() as c:
+        rows = c.execute('SELECT * FROM student_transfer_history ORDER BY transfer_date DESC,created_at DESC LIMIT 1000').fetchall()
+    return jsonify([dict(row) for row in rows if row['student_id'] in ids or str(row['admission_number'] or '') in admissions])
+
+@app.get('/api/workflows/transfers')
+@role_required('admin','principal','teacher')
+def workflow_transfers_list():
+    user = current_user()
+    assigned = _assigned_classes(user)
+    with db() as c:
+        rows = c.execute('SELECT * FROM student_transfer_history ORDER BY transfer_date DESC,created_at DESC LIMIT 3000').fetchall()
+    return jsonify([dict(row) for row in rows if user['role'] != 'teacher' or row['to_class'] in assigned or row['from_class'] in assigned])
+
 @app.post('/api/workflows/promotions')
 @role_required('admin')
 def workflow_promotion_create():
@@ -4343,6 +5058,8 @@ def workflow_result_submit(record_id):
         if not result_row: return jsonify(error='Result record not found.'),404
         result=json.loads(result_row['data']); cls=str(result.get('class_arm_id') or ''); subject=str(result.get('subject_id') or '')
         if not teacher_assignment_allows(user,{'class_arm_id':cls,'subject_id':subject},write=True): return jsonify(error='You may submit results only for your assigned subject and class.'),403
+        period_error=teacher_result_period_error(c,result)
+        if period_error: return jsonify(error=period_error),409
         existing=c.execute("SELECT * FROM result_reviews WHERE result_record_id=? ORDER BY created_at DESC LIMIT 1",(record_id,)).fetchone()
         if existing and existing['status']=='submitted': return jsonify(id=existing['id'],status='submitted'),200
         if existing and existing['status']=='correction_requested':

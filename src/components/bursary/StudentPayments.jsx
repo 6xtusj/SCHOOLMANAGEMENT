@@ -47,7 +47,7 @@ export default function StudentPayments({ students, payments, fees = [], session
   const feeName = feeKey === 'school_fees' ? 'School fees' : selectedFee?.name || '';
 
   const save = async () => {
-    if (!student || !amountToRecord || !feeName || amountToRecord > amount) return;
+    if (!session || !term || !student || !amountToRecord || !feeName || amountToRecord > amount) return;
     setSaving(true);
     await base44.entities.Payment.create({
       student_id: student.id,
@@ -78,7 +78,7 @@ export default function StudentPayments({ students, payments, fees = [], session
   return (
     <div className="space-y-4">
       <div className="flex justify-end">
-        <Button onClick={() => setOpen(true)} className="gap-2"><Plus className="h-4 w-4" /> Record payment</Button>
+        <Button onClick={() => setOpen(true)} className="gap-2" disabled={!session || !term}><Plus className="h-4 w-4" /> Record payment</Button>
       </div>
 
       <div className="surface overflow-hidden">
@@ -177,7 +177,7 @@ export default function StudentPayments({ students, payments, fees = [], session
             </div>
             <div className="flex justify-end gap-2">
               <Button variant="outline" onClick={() => setOpen(false)}>Cancel</Button>
-              <Button onClick={save} disabled={saving || !studentId || !amount || !feeName || !(Number(amountToRecord) > 0) || Number(amountToRecord) > amount}>
+              <Button onClick={save} disabled={saving || !session || !term || !studentId || !amount || !feeName || !(Number(amountToRecord) > 0) || Number(amountToRecord) > amount}>
                 {saving && <Loader2 className="mr-2 h-4 w-4 animate-spin" />} Save payment
               </Button>
             </div>

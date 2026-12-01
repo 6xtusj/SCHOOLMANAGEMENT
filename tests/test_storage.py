@@ -19,8 +19,12 @@ class StorageTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)
         self.db_path = self.root / 'test.db'
-        with sqlite3.connect(self.db_path) as conn:
+        conn = sqlite3.connect(self.db_path)
+        try:
             conn.execute('CREATE TABLE stored_files (filename TEXT PRIMARY KEY, content BLOB NOT NULL, content_type TEXT NOT NULL, size_bytes INTEGER NOT NULL, sha256 TEXT NOT NULL, created_at TEXT NOT NULL)')
+            conn.commit()
+        finally:
+            conn.close()
 
     def tearDown(self):
         self.temp.cleanup()

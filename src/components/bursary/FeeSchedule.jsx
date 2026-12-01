@@ -10,6 +10,10 @@ export default function FeeSchedule({ fees, archivedFees = [], session, term, re
   const [form, setForm] = useState({ name: '', level: 'all', track: 'all', amount: '', category: 'school_fee', deadline: '', penalty_type: 'none', penalty_amount: '', installments_allowed: false });
 
   const add = async () => {
+    if (!session || !term) {
+      window.alert('Set a current academic session and term before creating term fees.');
+      return;
+    }
     if (!form.name.trim() || !form.amount) return;
     const response = await fetch('/api/approvals', { method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ kind: 'fee_change', payload: { operation: 'create', name: form.name, level: form.level === 'all' ? '' : form.level, track: form.track === 'all' ? '' : form.track, amount: Number(form.amount), session, term, category: form.category, pay_once_per_term: form.category === 'school_fee', installments_allowed: form.installments_allowed, deadline: form.deadline, penalty_type: form.category === 'other_fee' ? form.penalty_type : 'none', penalty_amount: form.category === 'other_fee' && form.penalty_type === 'extra_fee' ? Number(form.penalty_amount) || 0 : 0 } }) });
     const result = await response.json();
@@ -69,7 +73,7 @@ export default function FeeSchedule({ fees, archivedFees = [], session, term, re
           <Input type="number" value={form.amount} onChange={(e) => setForm({ ...form, amount: e.target.value })} className="w-32" />
         </div>
         {form.category === 'other_fee' && <><div className="space-y-1.5"><Label className="text-[11px] uppercase tracking-wide text-muted-foreground">Deadline (optional)</Label><Input type="date" value={form.deadline} onChange={(e) => setForm({ ...form, deadline: e.target.value })} /></div><div className="space-y-1.5"><Label className="text-[11px] uppercase tracking-wide text-muted-foreground">Late penalty</Label><Select value={form.penalty_type} onValueChange={(value) => setForm({ ...form, penalty_type: value })}><SelectTrigger className="w-40"><SelectValue /></SelectTrigger><SelectContent><SelectItem value="none">No penalty</SelectItem><SelectItem value="extra_fee">Extra fee</SelectItem><SelectItem value="withhold_results">Withhold results</SelectItem></SelectContent></Select></div>{form.penalty_type === 'extra_fee' && <div className="space-y-1.5"><Label className="text-[11px] uppercase tracking-wide text-muted-foreground">Late fee (₦)</Label><Input type="number" min="0" value={form.penalty_amount} onChange={(e) => setForm({ ...form, penalty_amount: e.target.value })} className="w-32" /></div>}</>}
-        <Button onClick={add} className="gap-2"><Plus className="h-4 w-4" /> Submit fee for approval</Button>
+        <Button onClick={add} className="gap-2" disabled={!session || !term}><Plus className="h-4 w-4" /> Submit fee for approval</Button>
       </div>
 
       <div className="surface overflow-hidden">

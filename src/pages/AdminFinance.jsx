@@ -41,10 +41,14 @@ export default function AdminFinance() {
 
   useEffect(() => { load(); }, []);
 
-  const session = settings.session || '2025/2026';
-  const term = settings.term || 'First Term';
+  const session = settings.session || '';
+  const term = settings.term || '';
 
   const addFee = async () => {
+    if (!session || !term) {
+      window.alert('Set a current academic session and term in Admin Settings before creating term fees.');
+      return;
+    }
     if (!feeForm.name.trim() || !feeForm.amount) return;
     const response = await fetch('/api/approvals', { method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ kind: 'fee_change', payload: { operation: 'create', name: feeForm.name, level: feeForm.level === 'all' ? '' : feeForm.level, track: feeForm.track === 'all' ? '' : feeForm.track, amount: Number(feeForm.amount), session, term } }) });
     const result = await response.json();
@@ -77,7 +81,8 @@ export default function AdminFinance() {
 
   return (
     <AppShell role="admin">
-      <PageHeader title="Fees & finance" description={`${session} · ${term} — billing, collections and outstanding balances.`} />
+      <PageHeader title="Fees & finance" description={session && term ? `${session} · ${term} — billing, collections and outstanding balances.` : 'No current academic period is configured.'} />
+      {(!session || !term) && <p className="mb-4 rounded-md border border-warning/30 bg-warning/5 p-3 text-sm" role="status">Set a current session and term in Admin Settings before recording payments or creating term fees.</p>}
 
       <div className="mb-5 grid gap-3 sm:grid-cols-3">
         <div className="surface p-4">
@@ -104,7 +109,7 @@ export default function AdminFinance() {
 
         <TabsContent value="payments" className="space-y-4">
           <div className="flex justify-end">
-            <Button onClick={() => setPayOpen(true)} className="gap-2"><Wallet className="h-4 w-4" /> Record payment</Button>
+            <Button onClick={() => setPayOpen(true)} className="gap-2" disabled={!session || !term}><Wallet className="h-4 w-4" /> Record payment</Button>
           </div>
           {loading ? (
             <Loading />
@@ -211,7 +216,7 @@ export default function AdminFinance() {
               <Label className="text-[11px] uppercase tracking-wide text-muted-foreground">Amount (₦)</Label>
               <Input type="number" value={feeForm.amount} onChange={(e) => setFeeForm({ ...feeForm, amount: e.target.value })} className="w-32" />
             </div>
-            <Button onClick={addFee} className="gap-2"><Plus className="h-4 w-4" /> Submit fee for approval</Button>
+            <Button onClick={addFee} className="gap-2" disabled={!session || !term}><Plus className="h-4 w-4" /> Submit fee for approval</Button>
           </div>
 
           <div className="surface overflow-hidden">

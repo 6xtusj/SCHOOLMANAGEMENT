@@ -20,18 +20,36 @@ export default function ParentPortal() {
   const [data, setData] = useState(null);
   const [loadingChild, setLoadingChild] = useState(false);
   const [ready, setReady] = useState(false);
+  const [accessError, setAccessError] = useState('');
 
   useEffect(() => {
     if (!user?.email) return;
+    let cancelled = false;
     (async () => {
-      // The Flask API applies linked-child row-level access before returning records.
-      // Listing through that policy supports multiple guardian fields and multiple children.
-      const linkedRows = await base44.entities.Student.list({ limit: 500 });
-      const list = [...new Map(items(linkedRows).map((student) => [student.id, student])).values()];
-      setChildren(list);
-      setActiveId(list[0]?.id || '');
-      setReady(true);
+      setReady(false);
+      setAccessError('');
+      try {
+        const account = await base44.auth.me();
+        if (account.role !== 'parent') {
+          if (!(account.available_portal_roles || []).includes('parent')) {
+            throw new Error('Parent portal access has not been enabled for this account.');
+          }
+          await base44.auth.switchPortalRole('parent');
+          window.location.assign(window.location.pathname);
+          return;
+        }
+        const linkedRows = await base44.parent.children();
+        if (cancelled) return;
+        const list = [...new Map(items(linkedRows).map((student) => [student.id, student])).values()];
+        setChildren(list);
+        setActiveId(list[0]?.id || '');
+      } catch (error) {
+        if (!cancelled) setAccessError(error.message || 'Could not load linked children.');
+      } finally {
+        if (!cancelled) setReady(true);
+      }
     })();
+    return () => { cancelled = true; };
   }, [user?.email]);
 
   const active = children.find((c) => c.id === activeId);
@@ -60,6 +78,8 @@ export default function ParentPortal() {
 
       {loading || !ready ? (
         <div className="flex items-center gap-2 py-10 text-sm text-muted-foreground"><Loader2 className="h-4 w-4 animate-spin" /> Loading your family record…</div>
+      ) : accessError ? (
+        <div className="surface max-w-xl p-5" role="alert"><p className="text-sm font-semibold">Parent portal unavailable</p><p className="mt-1 text-sm text-muted-foreground">{accessError}</p></div>
       ) : !children.length ? (
         <EmptyState
           icon={Users}

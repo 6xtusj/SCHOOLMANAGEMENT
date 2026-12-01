@@ -10,6 +10,8 @@ import StaffPayroll from '@/components/bursary/StaffPayroll';
 import SchoolPaymentAccounts from '@/components/bursary/SchoolPaymentAccounts';
 import StaffBankDetails from '@/components/bursary/StaffBankDetails';
 import FeeReceiptReview from '@/components/bursary/FeeReceiptReview';
+import PaystackSetup from '@/components/bursary/PaystackSetup';
+import PaystackReconciliation from '@/components/bursary/PaystackReconciliation';
 import ApprovalPanel from '@/components/ApprovalPanel';
 import { Button } from '@/components/ui/button';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
@@ -79,10 +81,11 @@ export default function BursaryPortal() {
 
   useEffect(() => { load(); }, [load]);
 
-  const session = settings.session || '2025/2026';
-  const term = settings.term || 'First Term';
+  const session = settings.session || '';
+  const term = settings.term || '';
+  const hasCurrentPeriod = Boolean(session && term);
   const aliases = { payments: 'desk', receipts: 'receipts' };
-  const allowedTabs = ['desk', 'fees', 'status', 'payroll', 'approvals', 'receipts', 'school-accounts', 'staff-bank-details'];
+  const allowedTabs = ['desk', 'fees', 'status', 'payroll', 'approvals', 'receipts', 'school-accounts', 'staff-bank-details', 'paystack', 'reconciliation'];
   const requestedTab = aliases[tab] || tab;
   const current = allowedTabs.includes(requestedTab) ? requestedTab : 'desk';
 
@@ -113,6 +116,10 @@ export default function BursaryPortal() {
   };
 
   const sendFeeReminders = async () => {
+    if (!hasCurrentPeriod) {
+      setReminderError('Set a current academic session and term before sending fee reminders.');
+      return;
+    }
     if (!window.confirm(`Send an email reminder to students or guardians with an outstanding balance for ${term}, ${session}? Emails are sent now and are not scheduled.`)) return;
     setSendingReminders(true);
     setReminderMessage('');
@@ -138,13 +145,14 @@ export default function BursaryPortal() {
     <AppShell role="bursar">
       <PageHeader
         title={`Welcome${user?.full_name ? `, ${user.full_name.split(' ')[0]}` : ''}`}
-        description={`${session} · ${term} — fees, collections and staff payments.`}
-        actions={<Button variant="outline" onClick={sendFeeReminders} disabled={sendingReminders}>
+        description={hasCurrentPeriod ? `${session} · ${term} — fees, collections and staff payments.` : 'No current academic period is configured.'}
+        actions={<Button variant="outline" onClick={sendFeeReminders} disabled={sendingReminders || !hasCurrentPeriod}>
           {sendingReminders ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Mail className="mr-2 h-4 w-4" />}
           Send fee reminders
         </Button>}
       />
       {(reminderMessage || reminderError) && <p role={reminderError ? 'alert' : 'status'} className={`mb-4 text-sm ${reminderError ? 'text-destructive' : 'text-success'}`}>{reminderError || reminderMessage}</p>}
+      {!loading && !loadError && !hasCurrentPeriod && <p className="mb-4 rounded-md border border-warning/30 bg-warning/5 p-3 text-sm" role="status">Set a current session and term in Admin Settings before managing term fees, payments, or reminders.</p>}
 
       {loading ? (
         <div className="flex items-center gap-2 py-10 text-sm text-muted-foreground"><Loader2 className="h-4 w-4 animate-spin" /> Loading the bursary records…</div>
@@ -168,9 +176,12 @@ export default function BursaryPortal() {
               <TabsTrigger value="fees">Fee structure</TabsTrigger>
               <TabsTrigger value="status">Class fee status</TabsTrigger>
               <TabsTrigger value="payroll">Staff payments</TabsTrigger>
-              <TabsTrigger value="approvals">Approval requests</TabsTrigger>\n              <TabsTrigger value="receipts">Fee receipt approvals</TabsTrigger>
+              <TabsTrigger value="approvals">Approval requests</TabsTrigger>
+              <TabsTrigger value="receipts">Fee receipt approvals</TabsTrigger>
               <TabsTrigger value="school-accounts">School bank accounts</TabsTrigger>
               <TabsTrigger value="staff-bank-details">Staff bank details</TabsTrigger>
+              <TabsTrigger value="paystack">Set up Paystack</TabsTrigger>
+              <TabsTrigger value="reconciliation">Payment reconciliation</TabsTrigger>
             </TabsList>
 
             <TabsContent value="desk">
@@ -196,9 +207,12 @@ export default function BursaryPortal() {
             <TabsContent value="payroll">
               <StaffPayroll staff={staff} payments={staffPayments} reload={load} paymentRequestDay={settings.salary_payment_day || 25} />
             </TabsContent>
-            <TabsContent value="approvals"><ApprovalPanel role="bursar" /></TabsContent>\n            <TabsContent value="receipts"><FeeReceiptReview /></TabsContent>
+            <TabsContent value="approvals"><ApprovalPanel role="bursar" /></TabsContent>
+            <TabsContent value="receipts"><FeeReceiptReview /></TabsContent>
             <TabsContent value="school-accounts"><SchoolPaymentAccounts /></TabsContent>
             <TabsContent value="staff-bank-details"><StaffBankDetails /></TabsContent>
+            <TabsContent value="paystack"><PaystackSetup /></TabsContent>
+            <TabsContent value="reconciliation"><PaystackReconciliation /></TabsContent>
           </Tabs>
 
           <p className="mt-6 text-xs text-muted-foreground">

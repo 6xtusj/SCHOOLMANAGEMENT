@@ -27,7 +27,7 @@ export default function StudentPortal() {
     (async () => {
       // Backend row-level access returns only records linked to this student account.
       const own = items(await base44.entities.Student.list({ limit: 500 }));
-      const me = own.find((record) => [record.user_email, record.student_email].some((email) => String(email || '').toLowerCase() === user.email.toLowerCase())) || own[0];
+      const me = own.find((record) => [record.user_email, record.student_email].some((email) => String(email || '').trim().toLowerCase() === user.email.trim().toLowerCase()));
       if (!me) {
         setBusy(false);
         return;

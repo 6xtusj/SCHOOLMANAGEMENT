@@ -52,6 +52,16 @@ class WorkflowTests(unittest.TestCase):
                     conn.execute(f'DELETE FROM "{row["name"]}"')
             conn.execute("DELETE FROM auth_users WHERE lower(email) <> 'admin@school.local'")
         app.init_db()
+        with app.db() as conn:
+            owner = conn.execute("SELECT id FROM auth_users WHERE lower(email)='admin@school.local'").fetchone()
+            if owner:
+                # Ownership can be transferred by a test; restore the fixture owner before each case.
+                conn.execute('UPDATE school_security_settings SET primary_admin_user_id=?,updated_at=? WHERE id=1', (owner['id'], app.now()))
+                conn.execute("UPDATE auth_users SET role='admin',account_status='active' WHERE id=?", (owner['id'],))
+                for user_record in conn.execute("SELECT id,data FROM records WHERE entity='User' AND lower(json_extract(data,'$.email'))='admin@school.local'").fetchall():
+                    user_data = json.loads(user_record['data'])
+                    user_data.update(role='admin', account_status='active', is_primary_admin=True)
+                    conn.execute('UPDATE records SET data=?,updated_date=? WHERE id=?', (json.dumps(user_data), app.now(), user_record['id']))
         app.app.test_client_class = CsrfTestClient
         self.client = app.app.test_client()
         self.add_account('principal@school.test', 'principal')
@@ -460,6 +470,86 @@ class WorkflowTests(unittest.TestCase):
                 response = self.client.get(path)
                 self.assertEqual(response.status_code, 200, response.get_json())
 
+    def test_academic_calendar_controls_current_period_and_teacher_result_entry(self):
+        teacher_email = 'results.teacher@school.test'
+        self.add_account(teacher_email, 'teacher')
+        with app.db() as conn:
+            self.add_record(conn, 'Assignment', {
+                'type': 'subject', 'teacher_email': teacher_email,
+                'class_arm_id': 'class-a', 'subject_id': 'math',
+            })
+
+        self.login()
+        created_session = self.client.post('/api/academic/sessions', json={
+            'name': '2026/2027', 'starts_on': '2026-09-01', 'ends_on': '2027-07-31',
+        })
+        self.assertEqual(created_session.status_code, 201, created_session.get_json())
+        session_id = created_session.get_json()['id']
+
+        invalid_term = self.client.post(f'/api/academic/sessions/{session_id}/terms', json={
+            'name': 'Term 1', 'starts_on': '2026-09-01', 'ends_on': '2026-12-18',
+            'holidays': ['2026-12-25'],
+        })
+        self.assertEqual(invalid_term.status_code, 400, invalid_term.get_json())
+
+        created_term = self.client.post(f'/api/academic/sessions/{session_id}/terms', json={
+            'name': 'Term 1', 'starts_on': '2026-09-01', 'ends_on': '2026-12-18',
+            'exam_starts_on': '2026-12-07', 'exam_ends_on': '2026-12-17',
+            'closing_on': '2026-12-18', 'holidays': ['2026-10-01'],
+        })
+        self.assertEqual(created_term.status_code, 201, created_term.get_json())
+        term_id = created_term.get_json()['id']
+        self.assertEqual(created_term.get_json()['name'], 'First Term')
+
+        overlap = self.client.post(f'/api/academic/sessions/{session_id}/terms', json={
+            'name': 'Second Term', 'starts_on': '2026-12-18', 'ends_on': '2027-03-20',
+        })
+        self.assertEqual(overlap.status_code, 409, overlap.get_json())
+
+        activated = self.client.post(f'/api/academic/terms/{term_id}/activate', json={})
+        self.assertEqual(activated.status_code, 200, activated.get_json())
+        calendar = self.client.get('/api/academic/sessions').get_json()
+        current_session = next(row for row in calendar if row['id'] == session_id)
+        self.assertTrue(current_session['is_current'])
+        self.assertTrue(next(row for row in current_session['terms'] if row['id'] == term_id)['is_active'])
+        settings_rows = self.client.get('/api/entities/SchoolSettings?sort=-updated_date').get_json()
+        self.assertEqual(settings_rows[0].get('session'), '2026/2027', settings_rows)
+        self.assertEqual(settings_rows[0].get('term'), 'First Term', settings_rows)
+
+        result_payload = {
+            'student_id': 'student-a', 'student_name': 'Learner A',
+            'class_arm_id': 'class-a', 'subject_id': 'math',
+            'session': '2026/2027', 'term': 'First Term',
+            'ca': 10, 'assignment_score': 5, 'test': 5, 'exam': 30,
+            'total': 50, 'grade': 'C', 'teacher_email': teacher_email,
+        }
+        self.client.post('/api/auth/logout')
+        self.login(teacher_email, self.password)
+        result = self.client.post('/api/entities/Result', json=result_payload)
+        self.assertEqual(result.status_code, 201, result.get_json())
+        result_id = result.get_json()['id']
+
+        self.client.post('/api/auth/logout')
+        self.login()
+        for stage in ('exams', 'closing', 'finished'):
+            response = self.client.post(f'/api/academic/terms/{term_id}/status', json={'status': stage})
+            self.assertEqual(response.status_code, 200, response.get_json())
+
+        with app.db() as conn:
+            settings = json.loads(conn.execute(
+                "SELECT data FROM records WHERE entity='SchoolSettings' ORDER BY updated_date DESC LIMIT 1"
+            ).fetchone()['data'])
+        self.assertEqual(settings['session'], '2026/2027')
+        self.assertEqual(settings['term'], '')
+        self.client.post('/api/auth/logout')
+        self.login(teacher_email, self.password)
+        rejected_create = self.client.post('/api/entities/Result', json=result_payload)
+        self.assertEqual(rejected_create.status_code, 409, rejected_create.get_json())
+        rejected_update = self.client.patch(f'/api/entities/Result/{result_id}', json={'exam': 31})
+        self.assertEqual(rejected_update.status_code, 409, rejected_update.get_json())
+        rejected_submit = self.client.post(f'/api/workflows/results/{result_id}/submit', json={})
+        self.assertEqual(rejected_submit.status_code, 409, rejected_submit.get_json())
+
     def test_notification_preferences_control_email_dispatch(self):
         user_id = self.add_account('parent@school.test', 'parent')
         self.login('parent@school.test', self.password)
@@ -563,6 +653,155 @@ class WorkflowTests(unittest.TestCase):
         switched_back = self.client.post('/api/auth/portal-role', json={'role':'principal'})
         self.assertEqual(switched_back.status_code, 200, switched_back.get_json())
         self.assertEqual(self.client.get('/api/auth/me').get_json()['primary_role'], 'principal')
+
+    def test_staff_parent_portal_lists_only_explicitly_linked_children(self):
+        email = 'class-teacher-parent@school.test'
+        teacher_id = self.add_account(email, 'teacher')
+        with app.db() as conn:
+            linked_id = self.add_record(conn, 'Student', {
+                'full_name': 'Linked Child', 'class_arm_id': 'class-a',
+                'guardian_email': email,
+            })
+            roster_id = self.add_record(conn, 'Student', {
+                'full_name': 'Class Student', 'class_arm_id': 'class-a',
+                'user_email': email, 'guardian_email': 'another-guardian@school.test',
+            })
+            self.add_record(conn, 'Assignment', {
+                'type': 'form', 'teacher_email': email,
+                'class_arm_id': 'class-a', 'class_arm_name': 'Class A',
+            })
+            conn.execute(
+                'INSERT INTO user_portal_roles(id,user_id,portal_role,granted_by,granted_at) VALUES(?,?,?,?,?)',
+                (str(uuid.uuid4()), teacher_id, 'parent', 'primary-admin', app.now()),
+            )
+        self.login(email, self.password)
+        teacher_view = self.client.get('/api/entities/Student')
+        self.assertIn(roster_id, {row['id'] for row in teacher_view.get_json()})
+        denied = self.client.get('/api/parent/children')
+        self.assertEqual(denied.status_code, 403)
+        switched = self.client.post('/api/auth/portal-role', json={'role': 'parent'})
+        self.assertEqual(switched.status_code, 200, switched.get_json())
+        children = self.client.get('/api/parent/children')
+        self.assertEqual(children.status_code, 200, children.get_json())
+        self.assertEqual({row['id'] for row in children.get_json()}, {linked_id})
+        visible_students = self.client.get('/api/entities/Student')
+        self.assertEqual({row['id'] for row in visible_students.get_json()}, {linked_id})
+
+    def test_student_account_cannot_read_records_linked_only_as_guardian(self):
+        email = 'student@school.test'
+        self.add_account(email, 'student')
+        with app.db() as conn:
+            own_id = self.add_record(conn, 'Student', {'full_name': 'Own Record', 'user_email': email})
+            guardian_only_id = self.add_record(conn, 'Student', {
+                'full_name': 'Guardian-linked Record', 'guardian_email': email,
+                'user_email': 'other-student@school.test',
+            })
+        self.login(email, self.password)
+        visible = self.client.get('/api/entities/Student')
+        self.assertEqual(visible.status_code, 200, visible.get_json())
+        self.assertEqual({row['id'] for row in visible.get_json()}, {own_id})
+        self.assertNotIn(guardian_only_id, {row['id'] for row in visible.get_json()})
+
+    def test_timetable_settings_and_server_side_conflict_validation(self):
+        teacher_id = self.add_account('teacher-a@school.test', 'teacher')
+        parent_id = self.add_account('guardian-a@school.test', 'parent')
+        self.login()
+        with app.db() as conn:
+            self.add_record(conn, 'Student', {
+                'full_name': 'Class A Learner', 'class_arm_id': 'class-a',
+                'class_arm_name': 'Class-a', 'guardian_email': 'guardian-a@school.test',
+            })
+        settings = {
+            'school_name': 'Test School',
+            'school_opening_time': '08:00',
+            'school_closing_time': '16:00',
+            'lesson_duration_minutes': 40,
+            'break_enabled': True,
+            'break_name': 'Morning Break',
+            'break_start_time': '10:00',
+            'break_end_time': '10:30',
+        }
+        saved_settings = self.client.post('/api/entities/SchoolSettings', json=settings)
+        self.assertEqual(saved_settings.status_code, 201, saved_settings.get_json())
+
+        def create_lesson(class_id, teacher_email, room, start, end):
+            return self.client.post('/api/entities/TimetableEntry', json={
+                'class_arm_id': class_id,
+                'class_arm_name': class_id.title(),
+                'subject_id': 'math',
+                'subject_name': 'Mathematics',
+                'teacher_email': teacher_email,
+                'day': 'Monday',
+                'start_time': start,
+                'end_time': end,
+                'room': room,
+            })
+
+        bulk_conflict = self.client.post('/api/entities/TimetableEntry/bulk', json={'rows': [
+            {'class_arm_id': 'class-b', 'class_arm_name': 'Class B', 'subject_id': 'math', 'subject_name': 'Mathematics', 'teacher_email': 'teacher-b@school.test', 'day': 'Monday', 'start_time': '08:40', 'end_time': '09:20', 'room': 'Room 2'},
+            {'class_arm_id': 'class-b', 'class_arm_name': 'Class B', 'subject_id': 'science', 'subject_name': 'Science', 'teacher_email': 'teacher-c@school.test', 'day': 'Monday', 'start_time': '09:00', 'end_time': '09:40', 'room': 'Room 3'},
+        ]})
+        self.assertEqual(bulk_conflict.status_code, 409, bulk_conflict.get_json())
+        with app.db() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) AS n FROM records WHERE entity='TimetableEntry'").fetchone()['n'], 0)
+
+        created = create_lesson('class-a', 'teacher-a@school.test', 'Room 1', '09:00', '09:40')
+        self.assertEqual(created.status_code, 201, created.get_json())
+        with app.db() as conn:
+            notified_users = {
+                row['user_id'] for row in conn.execute(
+                    "SELECT user_id FROM in_app_notifications WHERE subject IN ('Timetable updated','Class timetable updated')"
+                ).fetchall()
+            }
+        self.assertIn(teacher_id, notified_users)
+        self.assertIn(parent_id, notified_users)
+        self.assertEqual(create_lesson('class-a', 'teacher-b@school.test', 'Room 2', '09:20', '10:00').status_code, 409)
+        self.assertEqual(create_lesson('class-b', 'teacher-a@school.test', 'Room 2', '09:20', '10:00').status_code, 409)
+        self.assertEqual(create_lesson('class-b', 'teacher-b@school.test', 'room 1', '09:20', '10:00').status_code, 409)
+        self.assertEqual(create_lesson('class-b', 'teacher-b@school.test', 'Room 3', '10:00', '10:40').status_code, 409)
+        self.assertEqual(create_lesson('class-b', 'teacher-b@school.test', 'Room 3', '07:20', '08:00').status_code, 409)
+
+        settings_id = saved_settings.get_json()['id']
+        invalid_change = self.client.patch(f'/api/entities/SchoolSettings/{settings_id}', json={
+            'break_start_time': '09:20', 'break_end_time': '09:50',
+        })
+        self.assertEqual(invalid_change.status_code, 400, invalid_change.get_json())
+
+    def test_class_arm_reassignment_records_transfer_history_for_student(self):
+        student_email = 'transferred-student@school.test'
+        self.add_account(student_email, 'student')
+        with app.db() as conn:
+            source_id = self.add_record(conn, 'ClassArm', {'display_name': 'JSS1 Blue', 'level': 'JSS1', 'active': True})
+            target_id = self.add_record(conn, 'ClassArm', {'display_name': 'JSS1 Red', 'level': 'JSS1', 'active': True})
+            student_id = self.add_record(conn, 'Student', {
+                'full_name': 'Transferred Learner', 'admission_no': 'SCH-100',
+                'user_email': student_email, 'level': 'JSS1',
+                'class_arm_id': source_id, 'class_arm_name': 'JSS1 Blue',
+            })
+        self.login()
+        invalid_date = self.client.post(f'/api/class-arms/{source_id}/reassign-delete', json={
+            'target_class_arm_id': target_id, 'transfer_date': '30/11/2026',
+        })
+        self.assertEqual(invalid_date.status_code, 400, invalid_date.get_json())
+        response = self.client.post(f'/api/class-arms/{source_id}/reassign-delete', json={
+            'target_class_arm_id': target_id, 'transfer_date': '2026-11-30',
+            'reason': 'Class-size balancing',
+        })
+        self.assertEqual(response.status_code, 200, response.get_json())
+        self.assertEqual(response.get_json()['students_reassigned'], 1)
+        with app.db() as conn:
+            history = conn.execute('SELECT * FROM student_transfer_history WHERE student_id=?', (student_id,)).fetchall()
+            updated = json.loads(conn.execute('SELECT data FROM records WHERE id=?', (student_id,)).fetchone()['data'])
+        self.assertEqual(len(history), 1)
+        self.assertEqual(history[0]['from_class'], 'JSS1 Blue')
+        self.assertEqual(history[0]['to_class'], 'JSS1 Red')
+        self.assertEqual(history[0]['reason'], 'Class-size balancing')
+        self.assertEqual(updated['class_arm_id'], target_id)
+        self.client.post('/api/auth/logout')
+        self.login(student_email, self.password)
+        student_history = self.client.get('/api/workflows/transfers/mine')
+        self.assertEqual(student_history.status_code, 200, student_history.get_json())
+        self.assertEqual([row['id'] for row in student_history.get_json()], [history[0]['id']])
 
     def test_primary_admin_role_update_does_not_fail_when_email_config_is_broken(self):
         target_id = self.add_account('role-change@school.test', 'teacher')
@@ -924,6 +1163,131 @@ class WorkflowTests(unittest.TestCase):
             excessive_payment = {**partial_payment, 'amount': 701}
             self.assertIn('remaining configured balance', app.payment_fee_error(conn, excessive_payment))
 
+    def test_paystack_is_available_only_after_bursary_saves_an_encrypted_key(self):
+        self.add_account('bursar@school.test', 'bursar')
+        self.add_account('student@school.test', 'student')
+        self.add_account('parent@school.test', 'parent')
+        student_id = str(uuid.uuid4())
+        fake_key = 'sk_test_' + ('A' * 32)
+        with app.db() as conn:
+            self.add_record(conn, 'SchoolSettings', {'session': '2026/2027', 'term': 'First Term'})
+            self.add_record(conn, 'Student', {
+                'full_name': 'Test Student', 'level': 'JSS 1', 'status': 'Active',
+                'user_email': 'student@school.test', 'guardian_email': 'parent@school.test',
+            }, student_id)
+            self.add_record(conn, 'FeeItem', {
+                'name': 'Tuition', 'amount': 25000, 'level': 'JSS 1',
+                'session': '2026/2027', 'term': 'First Term', 'category': 'school_fee',
+            })
+
+        self.login('student@school.test', self.password)
+        status = self.client.get('/api/payments/paystack/status')
+        self.assertEqual(status.status_code, 200)
+        self.assertEqual(status.get_json(), {'configured': False})
+        reconciliation_forbidden = self.client.get('/api/bursary/paystack/transactions')
+        self.assertEqual(reconciliation_forbidden.status_code, 403)
+        denied = self.client.post('/api/payments/paystack/initialize', json={
+            'student_id': student_id, 'fee_id': 'school_fees', 'amount': 25000,
+            'session': '2026/2027', 'term': 'First Term',
+        })
+        self.assertEqual(denied.status_code, 503)
+
+        self.client.post('/api/auth/logout')
+        self.login()
+        forbidden = self.client.put('/api/bursary/paystack/config', json={'secret_key': fake_key})
+        self.assertEqual(forbidden.status_code, 403)
+
+        self.client.post('/api/auth/logout')
+        self.login('bursar@school.test', self.password)
+        saved = self.client.put('/api/bursary/paystack/config', json={'secret_key': fake_key})
+        self.assertEqual(saved.status_code, 200, saved.get_json())
+        self.assertEqual(saved.get_json()['mode'], 'test')
+        config = self.client.get('/api/bursary/paystack/config')
+        self.assertEqual(config.status_code, 200)
+        self.assertNotIn('secret_key', config.get_json())
+        self.assertTrue(config.get_json()['configured'])
+        with app.db() as conn:
+            stored = conn.execute('SELECT secret_encrypted FROM paystack_config WHERE id=1').fetchone()
+        self.assertNotIn(fake_key, stored['secret_encrypted'])
+
+        self.client.post('/api/auth/logout')
+        self.login('student@school.test', self.password)
+        self.assertEqual(self.client.get('/api/payments/paystack/status').get_json(), {'configured': True})
+        self.client.post('/api/auth/logout')
+        self.login('parent@school.test', self.password)
+        self.assertEqual(self.client.get('/api/payments/paystack/status').get_json(), {'configured': True})
+        self.client.post('/api/auth/logout')
+        self.login('student@school.test', self.password)
+        with patch.object(app, '_paystack_request', return_value={'authorization_url': 'https://checkout.paystack.test/authorize'}) as gateway:
+            initialized = self.client.post('/api/payments/paystack/initialize', json={
+                'student_id': student_id, 'fee_id': 'school_fees', 'amount': 25000,
+                'session': '2026/2027', 'term': 'First Term',
+            })
+        self.assertEqual(initialized.status_code, 200, initialized.get_json())
+        self.assertEqual(initialized.get_json()['authorization_url'], 'https://checkout.paystack.test/authorize')
+        gateway.assert_called_once()
+
+        self.client.post('/api/auth/logout')
+        self.login('bursar@school.test', self.password)
+        reference = initialized.get_json()['reference']
+        pending = self.client.get('/api/bursary/paystack/transactions?status=pending')
+        self.assertEqual(pending.status_code, 200, pending.get_json())
+        self.assertEqual(pending.get_json()['transactions'][0]['reference'], reference)
+        self.assertEqual(pending.get_json()['transactions'][0]['student_name'], 'Test Student')
+        verified_gateway_response = {
+            'status': 'success', 'reference': reference, 'amount': 2500000,
+            'currency': 'NGN', 'paid_at': app.now(), 'channel': 'card',
+        }
+        for mismatch in (
+            {'amount': 2499999},
+            {'reference': 'unexpected_reference'},
+            {'currency': 'USD'},
+        ):
+            with patch.object(app, '_paystack_request', return_value={**verified_gateway_response, **mismatch}):
+                rejected = self.client.post(f'/api/bursary/paystack/transactions/{reference}/reconcile')
+            self.assertEqual(rejected.status_code, 409, rejected.get_json())
+            with app.db() as conn:
+                status = conn.execute('SELECT status FROM paystack_transactions WHERE reference=?', (reference,)).fetchone()['status']
+                payment_count = conn.execute(
+                    "SELECT COUNT(*) AS count FROM records WHERE entity='Payment' AND json_extract(data,'$.reference')=?",
+                    (reference,),
+                ).fetchone()['count']
+            self.assertEqual(status, 'pending')
+            self.assertEqual(payment_count, 0)
+        with patch.object(app, '_paystack_request', return_value=verified_gateway_response) as verify_gateway, \
+                patch.object(app, 'notify_payment_contacts') as notify_contacts:
+            reconciled = self.client.post(f'/api/bursary/paystack/transactions/{reference}/reconcile')
+        self.assertEqual(reconciled.status_code, 200, reconciled.get_json())
+        self.assertEqual(reconciled.get_json()['status'], 'success')
+        verify_gateway.assert_called_once()
+        notify_contacts.assert_called_once()
+
+        with patch.object(app, '_paystack_request') as no_duplicate_verification:
+            repeated = self.client.post(f'/api/bursary/paystack/transactions/{reference}/reconcile')
+        self.assertEqual(repeated.status_code, 200, repeated.get_json())
+        no_duplicate_verification.assert_not_called()
+        successful = self.client.get('/api/bursary/paystack/transactions?status=success')
+        self.assertEqual(len(successful.get_json()['transactions']), 1)
+        with app.db() as conn:
+            payment_count = conn.execute(
+                "SELECT COUNT(*) AS count FROM records WHERE entity='Payment' AND json_extract(data,'$.reference')=?",
+                (reference,),
+            ).fetchone()['count']
+        self.assertEqual(payment_count, 1)
+        self.assertEqual(self.client.delete('/api/bursary/paystack/config').status_code, 200)
+
+    def test_paystack_config_rejects_invalid_keys_and_can_be_removed(self):
+        self.add_account('bursar@school.test', 'bursar')
+        self.login('bursar@school.test', self.password)
+        invalid = self.client.put('/api/bursary/paystack/config', json={'secret_key': 'pk_test_not-a-secret'})
+        self.assertEqual(invalid.status_code, 400)
+        valid = self.client.put('/api/bursary/paystack/config', json={'secret_key': 'sk_test_' + ('B' * 32)})
+        self.assertEqual(valid.status_code, 200, valid.get_json())
+        removed = self.client.delete('/api/bursary/paystack/config')
+        self.assertEqual(removed.status_code, 200, removed.get_json())
+        self.assertFalse(removed.get_json()['configured'])
+        self.assertEqual(self.client.get('/api/bursary/paystack/config').get_json()['configured'], False)
+
     def test_admission_print_and_pass_decision_create_student_in_least_populated_arm(self):
         with app.db() as conn:
             arm_ids = []
@@ -1020,7 +1384,10 @@ class WorkflowTests(unittest.TestCase):
             created = self.client.post('/api/admissions', json=application)
         self.assertEqual(created.status_code, 201, created.get_json())
         self.assertFalse(created.get_json()['email_sent'])
-        send_mail.assert_called_once()
+        self.assertCountEqual(
+            [call.args[0] for call in send_mail.call_args_list],
+            ['admin@school.local', 'principal@school.test', 'guardian@school.test'],
+        )
         with app.db() as conn:
             row = conn.execute('SELECT status,exam_date,exam_time,exam_venue FROM admission_applications WHERE reference=?', (created.get_json()['reference'],)).fetchone()
         self.assertEqual((row['status'], row['exam_date'], row['exam_time'], row['exam_venue']), ('exam_scheduled', '2027-01-15', '09:00', 'School examination hall'))

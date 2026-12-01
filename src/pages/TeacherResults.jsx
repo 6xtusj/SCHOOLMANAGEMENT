@@ -9,7 +9,7 @@ import { Badge } from '@/components/ui/badge';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { useToast } from '@/components/ui/use-toast';
 import usePortalUser from '@/lib/usePortalUser';
-import { gradeOf, items, TERMS } from '@/lib/school';
+import { gradeOf, items } from '@/lib/school';
 import { getSchoolSettings } from '@/lib/schoolSettings';
 import { NotebookPen, Loader2 } from 'lucide-react';
 
@@ -21,6 +21,7 @@ export default function TeacherResults() {
   const [settings, setSettings] = useState({});
   const [session, setSession] = useState('');
   const [term, setTerm] = useState('');
+  const [termStatus, setTermStatus] = useState('');
   const [students, setStudents] = useState([]);
   const [existing, setExisting] = useState({});
   const [scores, setScores] = useState({});
@@ -31,10 +32,13 @@ export default function TeacherResults() {
 
   useEffect(() => {
     (async () => {
-      const cfg = await getSchoolSettings();
+      const [cfg, sessions] = await Promise.all([getSchoolSettings(), base44.academics.sessions()]);
       setSettings(cfg);
-      setSession(cfg.session || '2025/2026');
-      setTerm(cfg.term || 'First Term');
+      const activeSession = sessions.find((row) => row.terms?.some((termRow) => termRow.is_active));
+      const activeTerm = activeSession?.terms?.find((termRow) => termRow.is_active);
+      setSession(activeSession?.name || '');
+      setTerm(activeTerm?.name || '');
+      setTermStatus(activeTerm?.status || '');
       if (user?.email) {
         const res = await base44.entities.Assignment.filter({ teacher_email: user.email, type: 'subject' }, { limit: 200 });
         const list = items(res);
@@ -138,57 +142,62 @@ export default function TeacherResults() {
   };
 
   const save = async (submit) => {
-    if (!assignment) return;
+    if (!assignment || !session || !term || !['open', 'exams'].includes(termStatus)) return;
     setSaving(true);
-    const updates = [];
-    const creates = [];
-    students.forEach((s) => {
-      const values = scores[s.id] || {};
-      const filled = ['ca', 'assignment_score', 'test', 'exam'].some((k) => Number(values[k]) > 0);
-      if (!filled) return;
-      const total = totalOf(values);
-      const payload = {
-        student_id: s.id,
-        student_name: s.full_name,
-        student_email: s.user_email,
-        guardian_email: s.guardian_email,
-        admission_no: s.admission_no,
-        class_arm_id: assignment.class_arm_id,
-        class_arm_name: assignment.class_arm_name,
-        level: s.level,
-        subject_id: assignment.subject_id,
-        subject_name: assignment.subject_name,
-        session,
-        term,
-        ca: Number(values.ca) || 0,
-        assignment_score: Number(values.assignment_score) || 0,
-        test: Number(values.test) || 0,
-        exam: Number(values.exam) || 0,
-        total,
-        grade: gradeOf(total).grade,
-        teacher_email: user?.email || '',
-        status: submit ? 'submitted' : 'submitted',
-      };
-      const record = existing[s.id];
-      if (record) updates.push({ id: record.id, ...payload });
-      else creates.push(payload);
-    });
-    const createdRows = creates.length ? items(await base44.entities.Result.bulkCreate(creates)) : [];
-    if (updates.length) await base44.entities.Result.bulkUpdate(updates);
-    const submittedIds = [...createdRows.map((row) => row.id), ...updates.map((row) => row.id)];
-    for (const recordId of submittedIds) {
-      const response = await fetch(`/api/workflows/results/${recordId}/submit`, { method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({}) });
-      const data = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(data.error || 'Result review submission failed.');
+    try {
+      const updates = [];
+      const creates = [];
+      students.forEach((s) => {
+        const values = scores[s.id] || {};
+        const filled = ['ca', 'assignment_score', 'test', 'exam'].some((k) => Number(values[k]) > 0);
+        if (!filled) return;
+        const total = totalOf(values);
+        const payload = {
+          student_id: s.id,
+          student_name: s.full_name,
+          student_email: s.user_email,
+          guardian_email: s.guardian_email,
+          admission_no: s.admission_no,
+          class_arm_id: assignment.class_arm_id,
+          class_arm_name: assignment.class_arm_name,
+          level: s.level,
+          subject_id: assignment.subject_id,
+          subject_name: assignment.subject_name,
+          session,
+          term,
+          ca: Number(values.ca) || 0,
+          assignment_score: Number(values.assignment_score) || 0,
+          test: Number(values.test) || 0,
+          exam: Number(values.exam) || 0,
+          total,
+          grade: gradeOf(total).grade,
+          teacher_email: user?.email || '',
+          status: submit ? 'submitted' : 'submitted',
+        };
+        const record = existing[s.id];
+        if (record) updates.push({ id: record.id, ...payload });
+        else creates.push(payload);
+      });
+      const createdRows = creates.length ? items(await base44.entities.Result.bulkCreate(creates)) : [];
+      if (updates.length) await base44.entities.Result.bulkUpdate(updates);
+      const submittedIds = [...createdRows.map((row) => row.id), ...updates.map((row) => row.id)];
+      for (const recordId of submittedIds) {
+        const response = await fetch(`/api/workflows/results/${recordId}/submit`, { method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({}) });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(data.error || 'Result review submission failed.');
+      }
+      const rs = await base44.entities.Result.filter(
+        { class_arm_id: assignment.class_arm_id, subject_id: assignment.subject_id, session, term },
+        { limit: 400 }
+      );
+      setExisting(Object.fromEntries(items(rs).map((r) => [r.student_id, r])));
+      await refreshReviewQueue();
+      toast({ title: 'Results saved and sent for approval', description: `${assignment.subject_name} · ${assignment.class_arm_name}` });
+    } catch (error) {
+      toast({ title: 'Could not save results', description: error.message || 'Please try again.', variant: 'destructive' });
+    } finally {
+      setSaving(false);
     }
-    const rs = await base44.entities.Result.filter(
-      { class_arm_id: assignment.class_arm_id, subject_id: assignment.subject_id, session, term },
-      { limit: 400 }
-    );
-    setExisting(Object.fromEntries(items(rs).map((r) => [r.student_id, r])));
-    await refreshReviewQueue();
-    setSaving(false);
-    toast({ title: 'Results saved and sent for approval', description: `${assignment.subject_name} · ${assignment.class_arm_name}` });
   };
 
   if (loading) {
@@ -198,6 +207,11 @@ export default function TeacherResults() {
   return (
     <AppShell role="teacher">
       <PageHeader title="Subject results" description="Enter scores for the subjects assigned to you, then submit for approval." />
+      <div className="surface mb-5 flex flex-wrap gap-x-6 gap-y-2 p-4 text-sm">
+        <p><span className="text-muted-foreground">Current session:</span> {session || 'Not set'}</p>
+        <p><span className="text-muted-foreground">Current term:</span> {term || 'Not set'}{termStatus ? ` · ${termStatus}` : ''}</p>
+      </div>
+      {(!session || !term) && <p className="mb-5 rounded-md border border-warning/30 bg-warning/5 p-3 text-sm" role="status">The administrator has not set a current academic term. Result entry is unavailable until one is made current.</p>}
 
       {formGroups.length > 0 && <section className="surface mb-5 space-y-3 p-4">
         <div><h2 className="font-heading text-sm font-semibold">Form Teacher review</h2><p className="text-xs text-muted-foreground">Review subject sheets after all assigned subjects have complete student rosters.</p></div>
@@ -224,17 +238,7 @@ export default function TeacherResults() {
                 </SelectContent>
               </Select>
             </div>
-            <div className="space-y-1.5">
-              <label className="text-[11px] uppercase tracking-wide text-muted-foreground">Session</label>
-              <Input value={session} onChange={(e) => setSession(e.target.value)} className="w-32" />
-            </div>
-            <div className="space-y-1.5">
-              <label className="text-[11px] uppercase tracking-wide text-muted-foreground">Term</label>
-              <Select value={term} onValueChange={setTerm}>
-                <SelectTrigger className="w-40"><SelectValue /></SelectTrigger>
-                <SelectContent>{TERMS.map((t) => <SelectItem key={t} value={t}>{t}</SelectItem>)}</SelectContent>
-              </Select>
-            </div>
+            <p className="text-sm"><span className="text-[11px] uppercase tracking-wide text-muted-foreground">Academic period</span><br />{session || 'Not set'} · {term || 'No current term'}</p>
             <div className="ml-auto text-xs text-muted-foreground">
               CA {weights.ca} · Assign {weights.assignment} · Test {weights.test} · Exam {weights.exam}
             </div>
@@ -296,7 +300,7 @@ export default function TeacherResults() {
           </div>
 
           <div className="mt-4 flex items-center gap-3">
-            <Button onClick={() => save(true)} disabled={saving || !students.length}>
+            <Button onClick={() => save(true)} disabled={saving || !students.length || !['open', 'exams'].includes(termStatus)}>
               {saving && <Loader2 className="mr-2 h-4 w-4 animate-spin" />} Submit results for approval
             </Button>
             <p className="text-xs text-muted-foreground">Submitted sheets go to the form teacher, then the principal, before publication.</p>
