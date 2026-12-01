@@ -22,6 +22,8 @@ export default function RoleRedirect() {
           ? '/library'
             : role === 'boarding_staff'
               ? '/boarding'
+          : role === 'school_nurse'
+            ? '/nurse'
           : `/${role}`;
     navigate(target, { replace: true });
   }, [role, status, loading, navigate]);

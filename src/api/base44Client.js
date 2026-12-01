@@ -53,13 +53,15 @@ const entity = (name) => ({
   bulkCreate: (rows = []) => request(`/entities/${name}/bulk`, { method: 'POST', body: JSON.stringify({ rows }) }),
   bulkUpdate: (rows = []) => request(`/entities/${name}/bulk`, { method: 'PATCH', body: JSON.stringify({ rows }) }),
 });
-const entityNames = ['Assignment','Attendance','CalendarEvent','ClassArm','FeeItem','LibraryBook','LibraryLoan','Notice','Payment','PortalProfile','PortalRequest','ResourceItem','Result','SchoolSettings','StaffPayment','StaffProfile','Student','StudentDocument','Subject','TimetableEntry','User'];
+const entityNames = ['Assignment','Attendance','BoardingHouse','BoardingRoom','CalendarEvent','ClassArm','FeeItem','LibraryBook','LibraryLoan','Notice','Payment','PortalProfile','PortalRequest','ResourceItem','Result','SchoolSettings','StaffPayment','StaffProfile','Student','StudentDocument','Subject','TimetableEntry','User'];
 const entities = Object.fromEntries(entityNames.map((name) => [name, entity(name)]));
 const auth = {
   me: () => request('/auth/me'),
   switchPortalRole: (role) => request('/auth/portal-role', { method: 'POST', body: JSON.stringify({ role }) }),
   isAuthenticated: async () => { try { await request('/auth/me'); return true; } catch { return false; } },
   loginViaEmailPassword: (email, password) => request('/auth/login', { method: 'POST', body: JSON.stringify({ email, password }) }),
+  verifyLoginOtp: (challengeId, code) => request('/auth/mfa/verify', { method: 'POST', body: JSON.stringify({ challenge_id: challengeId, code }) }),
+  resendLoginOtp: (challengeId) => request('/auth/mfa/resend', { method: 'POST', body: JSON.stringify({ challenge_id: challengeId }) }),
   register: (payload) => request('/auth/register', { method: 'POST', body: JSON.stringify(payload) }),
   verifyOtp: ({ email, otpCode }) => request('/auth/verify', { method: 'POST', body: JSON.stringify({ email, otp: otpCode }) }),
   resendOtp: (email) => request('/auth/resend', { method: 'POST', body: JSON.stringify({ email }) }),
@@ -86,6 +88,10 @@ const base44 = {
     updateTerm: (id, payload) => request(`/academic/terms/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(payload) }),
     activateTerm: (id) => request(`/academic/terms/${encodeURIComponent(id)}/activate`, { method: 'POST', body: JSON.stringify({}) }),
     updateTermStatus: (id, status) => request(`/academic/terms/${encodeURIComponent(id)}/status`, { method: 'POST', body: JSON.stringify({ status }) }),
+  },
+  imports: {
+    preview: (entity, csv) => request('/admin/imports/preview', { method: 'POST', body: JSON.stringify({ entity, csv }) }),
+    commit: (previewId) => request('/admin/imports/commit', { method: 'POST', body: JSON.stringify({ preview_id: previewId }) }),
   },
   payments: {
     paystackStatus: () => request('/payments/paystack/status'),

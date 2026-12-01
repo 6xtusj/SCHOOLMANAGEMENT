@@ -68,12 +68,10 @@ export default function Register() {
     try {
       const result = await base44.auth.resendOtp(email);
       toast({
-        title: result?.email_sent ? "Code sent" : "Email was not sent",
-        description: result?.email_sent
-          ? "Check your inbox for the verification code."
-          : result?.local_verification_code
-            ? `Local testing code: ${result.local_verification_code}.`
-            : result?.email_error || "Ask the administrator to configure the school email provider.",
+        title: "Check your inbox",
+        description: result?.local_verification_code
+          ? `For local testing, use code ${result.local_verification_code}.`
+          : "If the address is eligible, a verification code has been sent.",
       });
     } catch (err) {
       setError(err.message || "Failed to resend code");

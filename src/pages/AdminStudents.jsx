@@ -11,6 +11,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/u
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { items, LEVELS, sortArms, today } from '@/lib/school';
 import { getSchoolSettings } from '@/lib/schoolSettings';
+import CsvImportExport from '@/components/admin/CsvImportExport';
 import { Plus, Pencil, Trash2, Search, GraduationCap, Loader2 } from 'lucide-react';
 
 const blank = {
@@ -126,6 +127,8 @@ export default function AdminStudents() {
           <Button onClick={openNew} className="gap-2"><Plus className="h-4 w-4" /> Admit student</Button>
         }
       />
+
+      <CsvImportExport entity="Student" onComplete={load} />
 
       <div className="mb-4 flex flex-col gap-2 xl:flex-row">
         <div className="relative flex-1">

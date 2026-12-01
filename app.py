@@ -1,6 +1,6 @@
 from __future__ import annotations
 import base64, html
-import json, mimetypes, os, re, secrets, uuid, smtplib, urllib.request, urllib.error, hmac
+import csv, json, mimetypes, os, re, secrets, uuid, smtplib, urllib.request, urllib.error, hmac
 from datetime import datetime, timedelta, timezone
 from functools import wraps
 from pathlib import Path
@@ -124,6 +124,49 @@ def password_policy_error(password):
     if not any(char.isdigit() for char in password) or not any(not char.isalnum() for char in password):
         return 'Password must contain a number and a symbol.'
     return None
+
+
+PRIVILEGED_MFA_ROLES = {'admin', 'principal', 'bursar', 'school_nurse'}
+
+
+def consume_request_rate_limit(action, email=None, identity_limit=10, ip_limit=60, window_minutes=60):
+    now_dt = datetime.now(timezone.utc)
+    now_value = now_dt.isoformat()
+    cutoff = (now_dt - timedelta(minutes=window_minutes)).isoformat()
+    buckets = []
+    if email:
+        identity = sha256(str(email).strip().lower().encode()).hexdigest()
+        buckets.append((f'{action}:identity:{identity}', identity_limit))
+    if request.remote_addr:
+        remote = sha256(str(request.remote_addr).encode()).hexdigest()
+        buckets.append((f'{action}:ip:{remote}', ip_limit))
+    if not buckets:
+        return False
+    with db() as conn:
+        conn.execute(
+            'DELETE FROM api_rate_limit_events WHERE created_at<?',
+            ((now_dt - timedelta(days=2)).isoformat(),),
+        )
+        for bucket, limit in buckets:
+            count = conn.execute(
+                'SELECT COUNT(*) AS count FROM api_rate_limit_events WHERE bucket=? AND created_at>=?',
+                (bucket, cutoff),
+            ).fetchone()['count']
+            if count >= limit:
+                return True
+        for bucket, _ in buckets:
+            conn.execute(
+                'INSERT INTO api_rate_limit_events(id,bucket,created_at) VALUES(?,?,?)',
+                (str(uuid.uuid4()), bucket, now_value),
+            )
+    return False
+
+
+def _masked_email(email):
+    local, separator, domain = str(email or '').partition('@')
+    if not separator:
+        return 'your email address'
+    return f'{local[:1]}{"*" * min(max(len(local) - 1, 2), 6)}@{domain}'
 
 
 def upload_content_matches(upload, extension):
@@ -750,8 +793,8 @@ def notify_roles(roles, category, subject, body, exclude_user_id=None, action_la
 def notify_notice_recipients(notice):
     audience = notice.get('audience', 'all')
     roles = {
-        'all': ('admin', 'principal', 'bursar', 'teacher', 'staff', 'librarian', 'boarding_staff', 'student', 'parent'),
-        'staff': ('admin', 'principal', 'bursar', 'teacher', 'staff', 'librarian', 'boarding_staff'),
+        'all': ('admin', 'principal', 'bursar', 'teacher', 'staff', 'librarian', 'boarding_staff', 'school_nurse', 'student', 'parent'),
+        'staff': ('admin', 'principal', 'bursar', 'teacher', 'staff', 'librarian', 'boarding_staff', 'school_nurse'),
         'students': ('student',),
         'parents': ('parent',),
     }.get(audience, ())
@@ -858,7 +901,7 @@ def make_invitation(record_id, email, role):
     link = f'{base}/register?invite={token}&email={quote(email)}'
     school_name = smtp_config().get('SCHOOL_NAME') or 'Your School'
     account_type = {'parent': 'Parent/Guardian', 'student': 'Student', 'bursar': 'Bursary', 'principal': 'Principal',
-                    'teacher': 'Teacher', 'librarian': 'Librarian'}.get(role, role.title())
+                    'teacher': 'Teacher', 'librarian': 'Librarian', 'school_nurse': 'School Nurse'}.get(role, role.title())
     body = (
         f'Dear {account_type},\n\nWelcome to {school_name}.\n\n'
         'An account has been created for you on the school portal. You can use the portal to access the school services and information available to your account.\n\n'
@@ -942,6 +985,11 @@ def migrate_schema(c):
     c.execute('CREATE INDEX IF NOT EXISTS idx_paystack_student_status ON paystack_transactions(student_id,status,created_at)')
     c.execute("CREATE INDEX IF NOT EXISTS idx_school_payment_accounts_status ON school_payment_accounts(status,purpose,submitted_at)")
     c.execute("CREATE TABLE IF NOT EXISTS staff_bank_details (staff_id TEXT PRIMARY KEY, encrypted_payload TEXT NOT NULL, updated_at TEXT NOT NULL, updated_by TEXT NOT NULL)")
+    c.execute("CREATE TABLE IF NOT EXISTS student_health_records (student_id TEXT PRIMARY KEY REFERENCES records(id) ON DELETE CASCADE, encrypted_payload TEXT NOT NULL, updated_at TEXT NOT NULL, updated_by TEXT NOT NULL)")
+    c.execute("CREATE TABLE IF NOT EXISTS school_import_previews (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, entity TEXT NOT NULL, encrypted_payload TEXT NOT NULL, expires_at TEXT NOT NULL, created_at TEXT NOT NULL)")
+    c.execute("CREATE TABLE IF NOT EXISTS external_exam_candidates (id TEXT PRIMARY KEY, student_id TEXT NOT NULL REFERENCES records(id) ON DELETE CASCADE, exam_type TEXT NOT NULL CHECK(exam_type IN ('WAEC','NECO','BECE')), exam_year INTEGER NOT NULL, candidate_number TEXT, exam_center TEXT NOT NULL DEFAULT '', created_by TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE(student_id,exam_type,exam_year), UNIQUE(exam_type,exam_year,candidate_number))")
+    c.execute("CREATE TABLE IF NOT EXISTS external_exam_subjects (id TEXT PRIMARY KEY, candidate_id TEXT NOT NULL REFERENCES external_exam_candidates(id) ON DELETE CASCADE, subject TEXT NOT NULL, grade TEXT NOT NULL DEFAULT '', score REAL, result_date TEXT, updated_at TEXT NOT NULL, updated_by TEXT NOT NULL, UNIQUE(candidate_id,subject))")
+    c.execute("CREATE INDEX IF NOT EXISTS idx_external_exam_candidates_filter ON external_exam_candidates(exam_type,exam_year,student_id)")
     c.execute("CREATE TABLE IF NOT EXISTS admission_number_counters (admission_year TEXT PRIMARY KEY, last_number INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL)")
     c.execute("CREATE TABLE IF NOT EXISTS staff_privileges (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, privilege_key TEXT NOT NULL, granted_by TEXT NOT NULL, created_at TEXT NOT NULL, starts_at TEXT NOT NULL, expires_at TEXT, revoked_at TEXT, note TEXT NOT NULL DEFAULT '')")
     c.execute("CREATE TABLE IF NOT EXISTS staff_admin_access (user_id TEXT PRIMARY KEY, restrict_admin INTEGER NOT NULL DEFAULT 0, updated_by TEXT NOT NULL, updated_at TEXT NOT NULL)")
@@ -952,6 +1000,9 @@ def migrate_schema(c):
     c.execute("CREATE INDEX IF NOT EXISTS idx_admission_number_year ON admission_number_counters(admission_year)")
     c.execute("INSERT OR IGNORE INTO schema_migrations(version,applied_at) VALUES(9,?)", (now(),))
     c.execute("INSERT OR IGNORE INTO schema_migrations(version,applied_at) VALUES(10,?)", (now(),))
+    c.execute("INSERT OR IGNORE INTO schema_migrations(version,applied_at) VALUES(11,?)", (now(),))
+    c.execute("INSERT OR IGNORE INTO schema_migrations(version,applied_at) VALUES(12,?)", (now(),))
+    c.execute("INSERT OR IGNORE INTO schema_migrations(version,applied_at) VALUES(13,?)", (now(),))
     c.execute("CREATE TABLE IF NOT EXISTS login_attempts (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL, ip_address TEXT NOT NULL, attempted_at TEXT NOT NULL, success INTEGER NOT NULL DEFAULT 0)")
     c.execute("CREATE INDEX IF NOT EXISTS idx_login_attempts_lookup ON login_attempts(email,ip_address,attempted_at)")
     c.execute("INSERT OR IGNORE INTO schema_migrations(version,applied_at) VALUES(6,?)", (now(),))
@@ -968,6 +1019,17 @@ def _bank_cipher():
     # planned key rotation because it also protects these encrypted payout details.
     key = urlsafe_b64encode(sha256((app.config['SECRET_KEY'] + '|staff-bank-details-v1').encode()).digest())
     return Fernet(key)
+
+
+def _student_health_cipher():
+    key = urlsafe_b64encode(sha256((app.config['SECRET_KEY'] + '|student-health-records-v1').encode()).digest())
+    return Fernet(key)
+
+
+def _school_import_cipher():
+    key = urlsafe_b64encode(sha256((app.config['SECRET_KEY'] + '|school-import-preview-v1').encode()).digest())
+    return Fernet(key)
+
 
 def _staff_record_for_user(conn, user):
     email = str(user.get('email') or '').lower()
@@ -993,7 +1055,7 @@ def _staff_record_for_user(conn, user):
     return {'id':staff_id,'data':json.dumps(profile)}
 
 def _staff_roles():
-    return ('teacher','staff','principal','bursar','librarian','boarding_staff','admin')
+    return ('teacher','staff','principal','bursar','librarian','boarding_staff','school_nurse','admin')
 
 
 STAFF_PRIVILEGE_CATALOG = {
@@ -1138,10 +1200,16 @@ def _ensure_unique_admission_number(conn, admission_no, exclude_id=None):
         params.append(str(exclude_id))
     return conn.execute(query + ' LIMIT 1', params).fetchone() is None
 
+def _write_audit(conn, actor, action, target_type=None, target_id=None, details=None):
+    conn.execute(
+        'INSERT INTO school_audit_log(id,actor_id,actor_role,action,target_type,target_id,details_json,created_at) VALUES(?,?,?,?,?,?,?,?)',
+        (str(uuid.uuid4()),actor.get('id'),actor.get('role'),action,target_type,target_id,json.dumps(details or {}),now()),
+    )
+
+
 def audit(actor, action, target_type=None, target_id=None, details=None):
     with db() as c:
-        c.execute('INSERT INTO school_audit_log(id,actor_id,actor_role,action,target_type,target_id,details_json,created_at) VALUES(?,?,?,?,?,?,?,?)',
-                  (str(uuid.uuid4()), actor.get('id'), actor.get('role'), action, target_type, target_id, json.dumps(details or {}), now()))
+        _write_audit(c,actor,action,target_type,target_id,details)
 
 
 def _available_portal_roles(conn, user):
@@ -1166,7 +1234,7 @@ def _available_portal_roles(conn, user):
     if linked_child:
         roles.append('parent')
     # Keep only supported portal roles and retain their stable display order.
-    allowed = {'admin','principal','teacher','bursar','librarian','boarding_staff','student','parent'}
+    allowed = {'admin','principal','teacher','bursar','librarian','boarding_staff','school_nurse','student','parent'}
     return list(dict.fromkeys(role for role in roles if role in allowed))
 
 
@@ -2037,7 +2105,7 @@ def sync_portal_account_records(conn):
     # Ensure every employed portal account has one stable staff-directory record.
     # This makes Admin/Principal/Bursary/Librarian bank details and payroll use the
     # same staff ID even if an older account only had a PortalProfile.
-    staff_accounts=conn.execute("SELECT id,email,full_name,role,created_date FROM auth_users WHERE role IN ('teacher','staff','principal','bursar','librarian','boarding_staff','admin')").fetchall()
+    staff_accounts=conn.execute("SELECT id,email,full_name,role,created_date FROM auth_users WHERE role IN ('teacher','staff','principal','bursar','librarian','boarding_staff','school_nurse','admin')").fetchall()
     for account in staff_accounts:
         email=str(account['email'] or '').lower()
         existing=conn.execute("SELECT id FROM records WHERE entity='StaffProfile' AND lower(json_extract(data,'$.email'))=? LIMIT 1",(email,)).fetchone()
@@ -2163,6 +2231,10 @@ def init_db():
         c.execute('CREATE TABLE IF NOT EXISTS reset_tokens (token TEXT PRIMARY KEY, user_id TEXT NOT NULL, expires_at TEXT NOT NULL)')
         c.execute('CREATE TABLE IF NOT EXISTS invite_tokens (token TEXT PRIMARY KEY, record_id TEXT NOT NULL, email TEXT NOT NULL, expires_at TEXT NOT NULL, created_at TEXT NOT NULL)')
         c.execute('CREATE TABLE IF NOT EXISTS verification_codes (email TEXT PRIMARY KEY, code TEXT NOT NULL, expires_at TEXT NOT NULL)')
+        c.execute('CREATE TABLE IF NOT EXISTS login_mfa_challenges (challenge_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL, code_hash TEXT NOT NULL, expires_at TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL)')
+        c.execute('CREATE INDEX IF NOT EXISTS idx_login_mfa_user_expiry ON login_mfa_challenges(user_id,expires_at)')
+        c.execute('CREATE TABLE IF NOT EXISTS api_rate_limit_events (id TEXT PRIMARY KEY, bucket TEXT NOT NULL, created_at TEXT NOT NULL)')
+        c.execute('CREATE INDEX IF NOT EXISTS idx_api_rate_limit_bucket_time ON api_rate_limit_events(bucket,created_at)')
         # Synchronize the existing School Settings academic period into the session tables; do not create a second settings surface.
         settings_row=c.execute("SELECT data FROM records WHERE entity='SchoolSettings' ORDER BY updated_date DESC LIMIT 1").fetchone()
         if settings_row:
@@ -2750,6 +2822,259 @@ def validate_entity(name, data, partial=False):
     return None
 
 
+CSV_IMPORT_FIELDS = {
+    'Student': {
+        'admission_no','full_name','gender','date_of_birth','admission_date','level',
+        'class_arm_id','class_arm_name','track','status','guardian_name','guardian_phone',
+        'guardian_email','user_email','address','boarding_status',
+    },
+    'StaffProfile': {
+        'full_name','email','phone','gender','date_of_birth','nationality','address',
+        'role','active','employment_date',
+    },
+}
+
+
+def _validate_school_import_rows(conn, entity, rows):
+    errors=[]
+    seen_keys=set()
+    existing_keys=set()
+    unique_field='admission_no' if entity=='Student' else 'email'
+    for existing in conn.execute('SELECT data FROM records WHERE entity=?',(entity,)).fetchall():
+        try:
+            data=json.loads(existing['data'])
+        except json.JSONDecodeError:
+            continue
+        key=str(data.get(unique_field) or '').strip().casefold()
+        if key:
+            existing_keys.add(key)
+    for row in rows:
+        line=row['line']
+        data=row['data']
+        key=str(data.get(unique_field) or '').strip().casefold()
+        if key and (key in existing_keys or key in seen_keys):
+            errors.append(f"Line {line}: {unique_field.replace('_',' ').title()} {key} is already in use.")
+        if key:
+            seen_keys.add(key)
+        if entity=='StaffProfile':
+            email=str(data.get('email') or '').strip()
+            if email and not re.fullmatch(r'[^@\s]+@[^@\s]+\.[^@\s]+',email):
+                errors.append(f'Line {line}: enter a valid staff email address.')
+        for date_field in (('date_of_birth','admission_date') if entity=='Student' else ('date_of_birth','employment_date')):
+            value=data.get(date_field)
+            if value and not _valid_iso_date(value):
+                errors.append(f'Line {line}: {date_field.replace("_"," ").title()} must use YYYY-MM-DD format.')
+        if entity=='Student' and data.get('class_arm_id'):
+            arm=conn.execute("SELECT data FROM records WHERE entity='ClassArm' AND id=?",(data['class_arm_id'],)).fetchone()
+            if not arm:
+                errors.append(f'Line {line}: class_arm_id does not match an existing class arm.')
+            else:
+                details=json.loads(arm['data'])
+                data['class_arm_name']=str(details.get('display_name') or details.get('name') or '')
+                data['level']=str(details.get('level') or data.get('level') or '')
+                data['track']=str(details.get('track') or data.get('track') or '')
+        validation_error=validate_entity(entity,data)
+        if validation_error:
+            errors.append(f'Line {line}: {validation_error}')
+    return errors
+
+
+def _parse_school_import_csv(conn, entity, csv_text):
+    if entity not in CSV_IMPORT_FIELDS:
+        return [],['Choose Student or StaffProfile for CSV import.']
+    if not isinstance(csv_text,str) or not csv_text.strip():
+        return [],['Choose a non-empty CSV file.']
+    if len(csv_text.encode('utf-8'))>1_000_000:
+        return [],['CSV files must be no larger than 1 MB.']
+    try:
+        reader=csv.DictReader(io.StringIO(csv_text.lstrip('\ufeff')),strict=True)
+        headers=[str(header or '').strip() for header in (reader.fieldnames or [])]
+    except csv.Error:
+        return [],['The CSV header could not be read.']
+    if not headers or any(not header for header in headers):
+        return [],['The CSV must include a header row with field names.']
+    if len(set(headers))!=len(headers):
+        return [],['CSV column names must be unique.']
+    unknown=set(headers)-CSV_IMPORT_FIELDS[entity]
+    if unknown:
+        return [],[f'Unsupported CSV columns: {", ".join(sorted(unknown))}.']
+    required_headers={'full_name'}|({'level'} if entity=='Student' else set())
+    if not required_headers.issubset(headers):
+        return [],[f"Include required columns: {', '.join(sorted(required_headers))}."]
+    parsed=[]
+    try:
+        for source in reader:
+            if len(parsed)>=500:
+                return [],['Import at most 500 records per CSV file.']
+            parsed.append((reader.line_num,source))
+    except csv.Error:
+        return [],['The CSV contains malformed quoted fields.']
+    rows=[]
+    errors=[]
+    for line,source in parsed:
+        if len(rows)>=500:
+            return [],['Import at most 500 records per CSV file.']
+        if None in source:
+            errors.append(f'Line {line}: row has more columns than the header.')
+            continue
+        raw={str(key).strip():str(value or '').strip() for key,value in source.items() if key is not None}
+        if not any(raw.values()):
+            continue
+        data={key:value for key,value in raw.items() if value}
+        if entity=='Student':
+            data.setdefault('status','Active')
+            if data.get('gender') and data['gender'].casefold() in ('m','male'):
+                data['gender']='Male'
+            elif data.get('gender') and data['gender'].casefold() in ('f','female'):
+                data['gender']='Female'
+            if data.get('boarding_status') and data['boarding_status'].casefold() in ('day','day student','day_student'):
+                data['boarding_status']='day'
+            elif data.get('boarding_status') and data['boarding_status'].casefold() in ('boarder','boarding'):
+                data['boarding_status']='boarder'
+        else:
+            data.setdefault('role','teacher')
+            data['role']=data['role'].casefold()
+            active=str(data.get('active','true')).casefold()
+            if active in ('true','yes','1','active'):
+                data['active']=True
+            elif active in ('false','no','0','inactive'):
+                data['active']=False
+            else:
+                errors.append(f'Line {line}: active must be true/false, yes/no or 1/0.')
+            if data.get('email'):
+                data['email']=data['email'].casefold()
+            if data.get('gender') and data['gender'].casefold() in ('m','male'):
+                data['gender']='Male'
+            elif data.get('gender') and data['gender'].casefold() in ('f','female'):
+                data['gender']='Female'
+        rows.append({'line':line,'data':data})
+    if not rows:
+        errors.append('The CSV has no data rows.')
+    errors.extend(_validate_school_import_rows(conn,entity,rows))
+    return rows,errors
+
+
+@app.post('/api/admin/imports/preview')
+@admin_required
+def school_import_preview():
+    user=current_user()
+    if request.content_length and request.content_length>2_100_000:
+        return jsonify(error='CSV import requests must be no larger than 2.1 MB.'),413
+    body=request.get_json(silent=True)
+    if not isinstance(body,dict):
+        return jsonify(error='Provide the import data as a JSON object.'),400
+    entity=str(body.get('entity') or '')
+    if not can_write(user,entity,'create',{}):
+        return jsonify(error='You do not have permission to import this type of record.'),403
+    with db() as c:
+        c.execute('DELETE FROM school_import_previews WHERE expires_at<?',(now(),))
+        rows,errors=_parse_school_import_csv(c,entity,body.get('csv'))
+        if errors:
+            return jsonify(errors=errors,valid_count=0,rows=[]),400
+        preview_id=secrets.token_urlsafe(32)
+        expires=(datetime.now(timezone.utc)+timedelta(minutes=15)).isoformat()
+        payload=json.dumps(rows)
+        encrypted=_school_import_cipher().encrypt(payload.encode()).decode()
+        c.execute(
+            'INSERT INTO school_import_previews(id,user_id,entity,encrypted_payload,expires_at,created_at) VALUES(?,?,?,?,?,?)',
+            (preview_id,user['id'],entity,encrypted,expires,now()),
+        )
+    return jsonify(preview_id=preview_id,entity=entity,valid_count=len(rows),errors=[],rows=rows[:20],expires_at=expires),201
+
+
+@app.post('/api/admin/imports/commit')
+@admin_required
+def school_import_commit():
+    user=current_user()
+    body=request.get_json(silent=True)
+    if not isinstance(body,dict):
+        return jsonify(error='Provide the import preview as a JSON object.'),400
+    preview_id=str(body.get('preview_id') or '')
+    if not preview_id:
+        return jsonify(error='Import preview is missing or expired. Preview the CSV again.'),400
+    with db() as c:
+        row=c.execute(
+            'SELECT entity,encrypted_payload,expires_at FROM school_import_previews WHERE id=? AND user_id=?',
+            (preview_id,user['id']),
+        ).fetchone()
+        if not row or row['expires_at']<now():
+            c.execute('DELETE FROM school_import_previews WHERE id=?',(preview_id,))
+            return jsonify(error='Import preview is missing or expired. Preview the CSV again.'),410
+        entity=row['entity']
+        if not can_write(user,entity,'create',{}):
+            return jsonify(error='You do not have permission to import this type of record.'),403
+        try:
+            rows=json.loads(_school_import_cipher().decrypt(row['encrypted_payload'].encode()).decode())
+        except (InvalidToken,UnicodeDecodeError,json.JSONDecodeError):
+            app.logger.exception('Unable to decrypt a pending school CSV import.')
+            return jsonify(error='The saved import preview cannot be read. Preview the CSV again.'),500
+        errors=_validate_school_import_rows(c,entity,rows)
+        if errors:
+            c.execute('DELETE FROM school_import_previews WHERE id=?',(preview_id,))
+            return jsonify(error='The records changed after preview. Review the CSV and preview it again.',errors=errors),409
+        stamp=now()
+        for item in rows:
+            data=dict(item['data'])
+            if entity=='Student':
+                if not str(data.get('admission_no') or '').strip():
+                    data['admission_no']=_next_admission_number(c,data.get('admission_date'))
+                if not _ensure_unique_admission_number(c,data.get('admission_no')):
+                    c.rollback()
+                    return jsonify(error=f"Registration number {data.get('admission_no')} is already in use. Preview the CSV again."),409
+                boarding_error=_boarding_allocation_error(c,data)
+                if boarding_error:
+                    c.rollback()
+                    return jsonify(error=f"Line {item['line']}: {boarding_error}"),400
+            validation_error=validate_entity(entity,data)
+            if validation_error:
+                c.rollback()
+                return jsonify(error=f"Line {item['line']}: {validation_error}"),400
+            c.execute(
+                'INSERT INTO records(id,entity,data,created_date,updated_date) VALUES(?,?,?,?,?)',
+                (str(uuid.uuid4()),entity,json.dumps(data),stamp,stamp),
+            )
+        c.execute('DELETE FROM school_import_previews WHERE id=?',(preview_id,))
+        _write_audit(c,user,'school_csv_imported',entity,None,{'count':len(rows)})
+    return jsonify(imported=len(rows),entity=entity)
+
+
+@app.get('/api/admin/exports/<entity>')
+@admin_required
+def school_csv_export(entity):
+    if entity not in CSV_IMPORT_FIELDS:
+        return jsonify(error='Choose Student or StaffProfile for CSV export.'),400
+    user=current_user()
+    if not can_read(user,entity,{}):
+        return jsonify(error='You do not have permission to export this type of record.'),403
+    fields=sorted(CSV_IMPORT_FIELDS[entity])
+    with db() as c:
+        rows=c.execute('SELECT data FROM records WHERE entity=? ORDER BY created_date',(entity,)).fetchall()
+    output=io.StringIO(newline='')
+    writer=csv.DictWriter(output,fieldnames=fields,extrasaction='ignore')
+    writer.writeheader()
+    for row in rows:
+        try:
+            data=json.loads(row['data'])
+        except json.JSONDecodeError:
+            continue
+        safe={}
+        for field in fields:
+            value=data.get(field,'')
+            if isinstance(value,bool):
+                value='true' if value else 'false'
+            elif value is None:
+                value=''
+            else:
+                value=str(value)
+            if value.lstrip().startswith(('=','+','-','@','\t','\r')):
+                value="'"+value
+            safe[field]=value
+        writer.writerow(safe)
+    content='\ufeff'+output.getvalue()
+    filename='students.csv' if entity=='Student' else 'staff.csv'
+    return send_file(io.BytesIO(content.encode('utf-8')),mimetype='text/csv; charset=utf-8',as_attachment=True,download_name=filename)
+
+
 def result_score_error(conn, data):
     settings_row=conn.execute("SELECT data FROM records WHERE entity='SchoolSettings' ORDER BY updated_date DESC LIMIT 1").fetchone()
     settings=json.loads(settings_row['data']) if settings_row else {}
@@ -2981,6 +3306,12 @@ def _admission_class_match(value):
     return re.sub(r'\s+', '', str(value or '')).casefold()
 
 
+def _admission_print_expires_on(exam_date):
+    if not _valid_iso_date(exam_date):
+        return None
+    return (datetime.strptime(exam_date, '%Y-%m-%d').date() + timedelta(days=30)).isoformat()
+
+
 @app.post('/api/admissions')
 def admission_application_create():
     site = public_site_content()
@@ -2997,6 +3328,8 @@ def admission_application_create():
     email = str(body['guardian_email']).strip().lower()
     if not re.fullmatch(r'[^@\s]+@[^@\s]+\.[^@\s]+', email):
         return jsonify(error='Enter a valid parent or guardian email address.'), 400
+    if consume_request_rate_limit('public-admission',email,identity_limit=5,ip_limit=25,window_minutes=60):
+        return jsonify(error='Too many applications were submitted. Wait before trying again.'),429
     if len(str(body['student_name']).strip()) > 160 or len(str(body['address']).strip()) > 500:
         return jsonify(error='Student name or home address is too long.'), 400
     application = {
@@ -3013,6 +3346,7 @@ def admission_application_create():
         'previous_class': str(body.get('previous_class') or '').strip()[:100],
     }
     token = secrets.token_urlsafe(32)
+    print_expires_on = _admission_print_expires_on(site.get('admission_date'))
     application_id = str(uuid.uuid4())
     reference = f"ADM-{datetime.now().year}-{application_id[:8].upper()}"
     stamp = now()
@@ -3043,6 +3377,7 @@ def admission_application_create():
                 f"The admission application for {application['student_name']} has been received.\n"
                 f"Application reference: {reference}\n"
                 f"Entrance examination: {site['admission_date']} at {site['admission_time']}\n"
+                f"Print link expires on: {print_expires_on}\n"
                 f"Venue: {site['admission_venue']}\n\n"
                 f"Print the examination request and bring it to the school: {print_url}\n\n"
                 "This is an application confirmation with the scheduled examination details. "
@@ -3054,6 +3389,7 @@ def admission_application_create():
     return jsonify(
         reference=reference,
         print_token=token,
+        print_expires_on=print_expires_on,
         email_sent=sent,
         email_error=None if sent else 'The school confirmation email could not be delivered. Print the letter and contact the guardian directly.',
     ), 201
@@ -3068,8 +3404,11 @@ def admission_print_slip():
         row = c.execute('SELECT * FROM admission_applications WHERE print_token_hash=?', (sha256(token.encode()).hexdigest(),)).fetchone()
     if not row:
         return jsonify(error='Application print link is invalid.'), 404
+    print_expires_on = _admission_print_expires_on(row['exam_date'])
+    if not print_expires_on or datetime.now(timezone.utc).date() > datetime.strptime(print_expires_on, '%Y-%m-%d').date():
+        return jsonify(error='This admission print link has expired. Contact the school office for a new copy.'), 410
     site = public_site_content()
-    return jsonify(reference=row['reference'], application=json.loads(row['application_json']), status=row['status'], exam_date=row['exam_date'], exam_time=row['exam_time'], exam_venue=row['exam_venue'], admission_instructions=site.get('admission_instructions'), school_name=site.get('school_name'), school_logo=site.get('school_logo'), school_address=site.get('address'), school_phone=site.get('phone'), school_email=site.get('email'))
+    return jsonify(reference=row['reference'], application=json.loads(row['application_json']), status=row['status'], exam_date=row['exam_date'], exam_time=row['exam_time'], exam_venue=row['exam_venue'], print_expires_on=print_expires_on, admission_instructions=site.get('admission_instructions'), school_name=site.get('school_name'), school_logo=site.get('school_logo'), school_address=site.get('address'), school_phone=site.get('phone'), school_email=site.get('email'))
 
 
 @app.get('/api/admissions')
@@ -3175,9 +3514,12 @@ def admission_application_decision(application_id):
 @app.post('/api/auth/login')
 def auth_login():
     body=request.get_json(silent=True) or {}; email=str(body.get('email','')).strip().lower(); password=str(body.get('password','')); ip=request.remote_addr or 'unknown'
+    if consume_request_rate_limit('auth-login', email, identity_limit=10, ip_limit=50, window_minutes=15):
+        return jsonify(error='Too many sign-in requests. Wait before trying again.'),429
     with db() as c:
         cutoff=(datetime.now(timezone.utc)-timedelta(minutes=15)).isoformat()
         c.execute('DELETE FROM login_attempts WHERE attempted_at < ?',((datetime.now(timezone.utc)-timedelta(days=7)).isoformat(),))
+        c.execute('DELETE FROM login_mfa_challenges WHERE expires_at<?', (now(),))
         attempts=c.execute('SELECT COUNT(*) AS n FROM login_attempts WHERE lower(email)=? AND ip_address=? AND success=0 AND attempted_at>=?',(email,ip,cutoff)).fetchone()['n']
         if attempts >= 10: return jsonify(error='Too many unsuccessful sign-in attempts. Wait 15 minutes before trying again.'),429
         row=c.execute('SELECT * FROM auth_users WHERE lower(email)=?',(email,)).fetchone()
@@ -3186,8 +3528,117 @@ def auth_login():
     if not valid: return jsonify(error='Invalid email or password.'),401
     if not row['email_verified']: return jsonify(error='Verify your email address before signing in.'),403
     if row['account_status'] != 'active': return jsonify(error='Your account is not active. Contact the school administrator.'),403
+    if str(row['role']).lower() in PRIVILEGED_MFA_ROLES:
+        challenge_id=secrets.token_urlsafe(32)
+        code=f'{secrets.randbelow(900000)+100000}'
+        expires=(datetime.now(timezone.utc)+timedelta(minutes=10)).isoformat()
+        with db() as c:
+            c.execute('DELETE FROM login_mfa_challenges WHERE user_id=?',(row['id'],))
+            c.execute(
+                'INSERT INTO login_mfa_challenges(challenge_hash,user_id,code_hash,expires_at,created_at) VALUES(?,?,?,?,?)',
+                (sha256(challenge_id.encode()).hexdigest(),row['id'],generate_password_hash(code),expires,now()),
+            )
+        school_name='Your School'
+        sent,error=send_mail(
+            email,
+            f'{school_name} privileged sign-in code',
+            f'Use this one-time code to finish signing in to {school_name}:\n\n{code}\n\n'
+            'This code expires in 10 minutes. Do not share it with anyone.',
+        )
+        local_code=not sent and os.environ.get('APP_ENV','development').lower()!='production'
+        if not sent and not local_code:
+            with db() as c:
+                c.execute('DELETE FROM login_mfa_challenges WHERE challenge_hash=?',(sha256(challenge_id.encode()).hexdigest(),))
+            app.logger.warning('Privileged sign-in code was not delivered for user %s: %s',row['id'],error or 'Email delivery failed.')
+            return jsonify(error='The sign-in security code could not be sent. Contact the school administrator.'),503
+        audit({'id':row['id'],'role':row['role'],'email':email},'privileged_login_code_sent','auth_user',row['id'],{'email_sent':sent})
+        return jsonify(
+            mfa_required=True,
+            challenge_id=challenge_id,
+            email_hint=_masked_email(email),
+            local_mfa_code=code if local_code else None,
+        )
     session.clear(); session['user_id']=row['id']; session['session_version']=row['session_version']; session.permanent=True
     return jsonify({'user':current_user()})
+
+
+@app.post('/api/auth/mfa/verify')
+def auth_mfa_verify():
+    body=request.get_json(silent=True) or {}
+    challenge_id=str(body.get('challenge_id') or '').strip()
+    code=str(body.get('code') or '').strip()
+    if not challenge_id or not re.fullmatch(r'\d{6}',code):
+        return jsonify(error='Enter the six-digit sign-in code.'),400
+    if consume_request_rate_limit('auth-mfa-verify',challenge_id,identity_limit=5,ip_limit=30,window_minutes=15):
+        return jsonify(error='Too many verification attempts. Request a new sign-in code.'),429
+    challenge_hash=sha256(challenge_id.encode()).hexdigest()
+    with db() as c:
+        row=c.execute(
+            'SELECT m.challenge_hash,m.user_id,m.code_hash,m.expires_at,m.attempts,'
+            'u.role,u.account_status,u.email_verified,u.session_version,u.email '
+            'FROM login_mfa_challenges m JOIN auth_users u ON u.id=m.user_id WHERE m.challenge_hash=?',
+            (challenge_hash,),
+        ).fetchone()
+        if not row or row['expires_at']<now() or row['account_status']!='active' or not row['email_verified'] or str(row['role']).lower() not in PRIVILEGED_MFA_ROLES:
+            c.execute('DELETE FROM login_mfa_challenges WHERE challenge_hash=?',(challenge_hash,))
+            return jsonify(error='The sign-in code is invalid or expired. Sign in again to request a new code.'),400
+        if row['attempts']>=5:
+            c.execute('DELETE FROM login_mfa_challenges WHERE challenge_hash=?',(challenge_hash,))
+            return jsonify(error='Too many incorrect codes. Sign in again to request a new code.'),429
+        if not check_password_hash(row['code_hash'],code):
+            c.execute('UPDATE login_mfa_challenges SET attempts=attempts+1 WHERE challenge_hash=?',(challenge_hash,))
+            return jsonify(error='The sign-in code is invalid or expired.'),400
+        deleted=c.execute('DELETE FROM login_mfa_challenges WHERE challenge_hash=? AND attempts<5 AND expires_at>=?',(challenge_hash,now()))
+        if not deleted.rowcount:
+            return jsonify(error='The sign-in code is invalid or expired. Sign in again to request a new code.'),400
+        user_id=row['user_id']; session_version=row['session_version']
+    session.clear()
+    session['user_id']=user_id
+    session['session_version']=session_version
+    session.permanent=True
+    user=current_user()
+    audit(user,'privileged_login_completed','auth_user',user_id)
+    return jsonify({'user':user})
+
+
+@app.post('/api/auth/mfa/resend')
+def auth_mfa_resend():
+    body=request.get_json(silent=True) or {}
+    challenge_id=str(body.get('challenge_id') or '').strip()
+    if not challenge_id:
+        return jsonify(error='Sign in again to request a new code.'),400
+    if consume_request_rate_limit('auth-mfa-resend',challenge_id,identity_limit=3,ip_limit=20,window_minutes=60):
+        return jsonify(error='Too many code requests. Wait before trying again.'),429
+    challenge_hash=sha256(challenge_id.encode()).hexdigest()
+    with db() as c:
+        row=c.execute(
+            'SELECT m.expires_at,u.email,u.full_name,u.account_status,u.role '
+            'FROM login_mfa_challenges m JOIN auth_users u ON u.id=m.user_id WHERE m.challenge_hash=?',
+            (challenge_hash,),
+        ).fetchone()
+    if not row or row['expires_at']<now() or row['account_status']!='active' or str(row['role']).lower() not in PRIVILEGED_MFA_ROLES:
+        return jsonify(error='The sign-in challenge has expired. Sign in again.'),400
+    code=f'{secrets.randbelow(900000)+100000}'
+    expires=(datetime.now(timezone.utc)+timedelta(minutes=10)).isoformat()
+    school_name='Your School'
+    sent,error=send_mail(
+        row['email'],
+        f'{school_name} privileged sign-in code',
+        f'Use this one-time code to finish signing in to {school_name}:\n\n{code}\n\n'
+        'This code expires in 10 minutes. Do not share it with anyone.',
+    )
+    local_code=not sent and os.environ.get('APP_ENV','development').lower()!='production'
+    if not sent and not local_code:
+        app.logger.warning('Privileged sign-in code could not be resent for user %s: %s',challenge_hash,error or 'Email delivery failed.')
+        return jsonify(error='The sign-in security code could not be sent. Try again later.'),503
+    with db() as c:
+        updated=c.execute(
+            'UPDATE login_mfa_challenges SET code_hash=?,expires_at=?,attempts=0 WHERE challenge_hash=? AND expires_at>=?',
+            (generate_password_hash(code),expires,challenge_hash,now()),
+        )
+        if not updated.rowcount:
+            return jsonify(error='The sign-in challenge has expired. Sign in again.'),400
+    return jsonify(ok=True,email_hint=_masked_email(row['email']),local_mfa_code=code if local_code else None)
 
 @app.get('/api/auth/me')
 def auth_me():
@@ -3245,6 +3696,8 @@ def auth_logout(): session.clear(); return jsonify(ok=True)
 @app.post('/api/auth/register')
 def auth_register():
     body=request.get_json(silent=True) or {}; email=str(body.get('email','')).strip().lower(); password=str(body.get('password',''))
+    if consume_request_rate_limit('auth-register',email,identity_limit=5,ip_limit=25,window_minutes=60):
+        return jsonify(error='Too many account requests. Wait before trying again.'),429
     policy_error=password_policy_error(password)
     if not re.fullmatch(r'[^@\s]+@[^@\s]+\.[^@\s]+',email): return jsonify(error='Enter a valid email address.'),400
     if policy_error: return jsonify(error=policy_error),400
@@ -3293,6 +3746,8 @@ def auth_register():
 @app.post('/api/auth/verify')
 def auth_verify():
     body=request.get_json(silent=True) or {}; email=str(body.get('email','')).lower(); otp=str(body.get('otp',''))
+    if consume_request_rate_limit('auth-verify',email,identity_limit=10,ip_limit=40,window_minutes=60):
+        return jsonify(error='Too many verification attempts. Wait before trying again.'),429
     with db() as c:
         code_row=c.execute('SELECT code,expires_at FROM verification_codes WHERE lower(email)=?',(email,)).fetchone()
         if code_row:
@@ -3313,9 +3768,16 @@ def auth_verify():
 @app.post('/api/auth/resend')
 def auth_resend():
     body=request.get_json(silent=True) or {}; email=str(body.get('email','')).strip().lower()
+    if consume_request_rate_limit('auth-resend',email,identity_limit=3,ip_limit=20,window_minutes=60):
+        return jsonify(error='Too many code requests. Wait before trying again.'),429
     with db() as c:
         user=c.execute('SELECT id FROM auth_users WHERE lower(email)=?',(email,)).fetchone()
-    if not user: return jsonify(error='Account not found.'),404
+    if not user:
+        return jsonify(
+            ok=True,
+            message='If the address is eligible, a verification code has been sent.',
+            local_verification_code=None,
+        )
     code=f'{secrets.randbelow(900000)+100000}'
     expires=(datetime.now(timezone.utc)+timedelta(minutes=15)).isoformat()
     school_name=smtp_config().get('SCHOOL_NAME') or 'Your School'
@@ -3328,11 +3790,17 @@ def auth_resend():
         with db() as c:
             c.execute('INSERT OR REPLACE INTO verification_codes(email,code,expires_at) VALUES(?,?,?)',
                       (email,generate_password_hash(code),expires))
-    return jsonify(ok=True,email_sent=sent,email_error=error,local_verification_code=code if local_code else None)
+    return jsonify(
+        ok=True,
+        message='If the address is eligible, a verification code has been sent.',
+        local_verification_code=code if local_code else None,
+    )
 
 @app.post('/api/auth/password/request')
 def password_request():
     body=request.get_json(silent=True) or {}; email=str(body.get('email','')).lower()
+    if consume_request_rate_limit('auth-password-request',email,identity_limit=3,ip_limit=20,window_minutes=60):
+        return jsonify(ok=True)
     with db() as c: row=c.execute('SELECT id,full_name FROM auth_users WHERE lower(email)=?',(email,)).fetchone()
     if row:
         base = public_base_url()
@@ -3362,6 +3830,8 @@ def password_request():
 @app.post('/api/auth/password/reset')
 def password_reset():
     body=request.get_json(silent=True) or {}; token=str(body.get('token') or ''); password=str(body.get('password',''))
+    if consume_request_rate_limit('auth-password-reset',token,identity_limit=10,ip_limit=40,window_minutes=60):
+        return jsonify(error='Too many password-reset attempts. Wait before trying again.'),429
     policy_error=password_policy_error(password)
     if policy_error: return jsonify(error=policy_error),400
     with db() as c:
@@ -4140,7 +4610,7 @@ def invite_user():
     if not is_primary_admin_id(current_user()['id']): return jsonify(error='Only the Primary Admin can create or assign portal accounts.'),403
     body=request.get_json(silent=True) or {}; email=str(body.get('email','')).strip().lower(); role=str(body.get('role','user'))
     if not email or not re.match(r'^[^@\s]+@[^@\s]+\.[^@\s]+$', email): return jsonify(error='Enter a valid email address.'),400
-    allowed={'principal','teacher','bursar','librarian','boarding_staff','student','parent','admin'}
+    allowed={'principal','teacher','bursar','librarian','boarding_staff','school_nurse','student','parent','admin'}
     if role == 'admin' and not is_primary_admin_id(current_user()['id']): return jsonify(error='Only the Primary Admin can appoint an additional Admin account.'),403
     if role not in allowed: return jsonify(error='Invalid portal role.'),400
     with db() as c:
@@ -5331,7 +5801,7 @@ def admin_staff_privileges_list():
     user=current_user()
     if not is_primary_admin_id(user['id']): return jsonify(error='Only the Primary Admin can manage staff privileges.'),403
     with db() as c:
-        staff=c.execute("SELECT a.id,a.email,a.full_name,a.role,a.account_status,COALESCE(p.restrict_admin,0) AS restrict_admin FROM auth_users a LEFT JOIN staff_admin_access p ON p.user_id=a.id WHERE a.role IN ('teacher','staff','principal','bursar','librarian','boarding_staff','admin') AND a.id<>? ORDER BY a.full_name,a.email",(user['id'],)).fetchall()
+        staff=c.execute("SELECT a.id,a.email,a.full_name,a.role,a.account_status,COALESCE(p.restrict_admin,0) AS restrict_admin FROM auth_users a LEFT JOIN staff_admin_access p ON p.user_id=a.id WHERE a.role IN ('teacher','staff','principal','bursar','librarian','boarding_staff','school_nurse','admin') AND a.id<>? ORDER BY a.full_name,a.email",(user['id'],)).fetchall()
         grants=c.execute('SELECT * FROM staff_privileges ORDER BY created_at DESC').fetchall()
     return jsonify(staff=[dict(row) for row in staff],grants=[dict(row,active=(row['revoked_at'] is None and row['starts_at']<=now() and (row['expires_at'] is None or row['expires_at']>now())),label=STAFF_PRIVILEGE_CATALOG.get(row['privilege_key'],(row['privilege_key'],'Unknown privilege'))[0]) for row in grants],catalog=[{'key':key,'label':value[0],'description':value[1]} for key,value in STAFF_PRIVILEGE_CATALOG.items()])
 
@@ -5403,7 +5873,7 @@ def admin_staff_privileges_withdraw(grant_id):
 @role_required('principal')
 def admin_handover_candidates():
     with db() as c:
-        rows=c.execute("SELECT id,email,full_name,role FROM auth_users WHERE role IN ('staff','teacher','bursar','librarian','boarding_staff','admin') AND account_status='active' AND id<>? ORDER BY full_name,email",(current_user()['id'],)).fetchall()
+        rows=c.execute("SELECT id,email,full_name,role FROM auth_users WHERE role IN ('staff','teacher','bursar','librarian','boarding_staff','school_nurse','admin') AND account_status='active' AND id<>? ORDER BY full_name,email",(current_user()['id'],)).fetchall()
     return jsonify([dict(r) for r in rows if not is_primary_admin_id(r['id'])])
 
 @app.get('/api/admin-handover')
@@ -5672,7 +6142,7 @@ def payroll_staff_bank_details():
     with db() as c:
         sync_portal_account_records(c)
         staff_rows=c.execute("SELECT r.id,r.data,s.encrypted_payload,s.updated_at FROM records r LEFT JOIN staff_bank_details s ON s.staff_id=r.id WHERE r.entity='StaffProfile' ORDER BY json_extract(r.data,'$.full_name') COLLATE NOCASE").fetchall()
-        auth_rows=c.execute("SELECT id,email,full_name,role,account_status FROM auth_users WHERE role IN ('teacher','staff','principal','bursar','librarian','boarding_staff','admin') ORDER BY full_name,email").fetchall()
+        auth_rows=c.execute("SELECT id,email,full_name,role,account_status FROM auth_users WHERE role IN ('teacher','staff','principal','bursar','librarian','boarding_staff','school_nurse','admin') ORDER BY full_name,email").fetchall()
         output=[]
         seen_emails=set()
         for row in staff_rows:
@@ -5885,6 +6355,329 @@ def _boarding_datetime(value):
         return parsed
     except (TypeError,ValueError):
         return None
+
+
+def _student_health_access(user, conn):
+    role=str((user or {}).get('role') or '')
+    if role=='school_nurse':
+        return True
+    if role not in ('admin','principal') or is_restricted_admin(user,conn):
+        return False
+    active_nurse=conn.execute(
+        "SELECT 1 FROM auth_users WHERE role='school_nurse' AND account_status='active' LIMIT 1"
+    ).fetchone()
+    return active_nurse is None
+
+
+@app.get('/api/health/students')
+@login_required
+def student_health_students():
+    user=current_user()
+    try:
+        limit=min(max(int(request.args.get('limit',50)),1),100)
+        offset=min(max(int(request.args.get('offset',0)),0),100000)
+    except (TypeError,ValueError):
+        return jsonify(error='Invalid result limit or offset.'),400
+    query=str(request.args.get('q') or '').strip().casefold()
+    if len(query)>120:
+        return jsonify(error='Student search text must not exceed 120 characters.'),400
+    with db() as c:
+        if not _student_health_access(user,c):
+            return jsonify(error='Student health access is restricted to the School Nurse; Admin or Principal access is available only when no active School Nurse is assigned.'),403
+        where="r.entity='Student'"
+        params=[]
+        if query:
+            where += " AND (lower(COALESCE(json_extract(r.data,'$.full_name'),'')) LIKE ? OR lower(COALESCE(json_extract(r.data,'$.admission_no'),'')) LIKE ?)"
+            pattern=f'%{query}%'
+            params.extend((pattern,pattern))
+        total=c.execute(f'SELECT COUNT(*) AS count FROM records r WHERE {where}',params).fetchone()['count']
+        rows=c.execute(
+            f"SELECT r.id,r.data,CASE WHEN h.student_id IS NULL THEN 0 ELSE 1 END AS has_health_record "
+            f"FROM records r LEFT JOIN student_health_records h ON h.student_id=r.id "
+            f"WHERE {where} ORDER BY lower(COALESCE(json_extract(r.data,'$.full_name'),'')),r.id LIMIT ? OFFSET ?",
+            (*params,limit,offset),
+        ).fetchall()
+        students=[]
+        for row in rows:
+            try:
+                details=json.loads(row['data'])
+            except json.JSONDecodeError:
+                continue
+            students.append({
+                'id':row['id'],
+                'full_name':str(details.get('full_name') or 'Unnamed student'),
+                'admission_no':str(details.get('admission_no') or ''),
+                'class_name':str(details.get('class_arm_name') or details.get('level') or ''),
+                'has_health_record':bool(row['has_health_record']),
+            })
+    return jsonify(items=students,total=total,limit=limit,offset=offset)
+
+
+@app.route('/api/health/records/<student_id>',methods=['GET','PUT'])
+@login_required
+def student_health_record(student_id):
+    user=current_user()
+    with db() as c:
+        if not _student_health_access(user,c):
+            return jsonify(error='Student health access is restricted to the School Nurse; Admin or Principal access is available only when no active School Nurse is assigned.'),403
+        student=c.execute("SELECT id FROM records WHERE entity='Student' AND id=?",(str(student_id),)).fetchone()
+        if not student:
+            return jsonify(error='Student record not found.'),404
+        row=c.execute('SELECT encrypted_payload,updated_at FROM student_health_records WHERE student_id=?',(str(student_id),)).fetchone()
+        health={}
+        if row:
+            try:
+                health=json.loads(_student_health_cipher().decrypt(row['encrypted_payload'].encode()).decode())
+            except (InvalidToken,UnicodeDecodeError,json.JSONDecodeError):
+                app.logger.exception('Unable to decrypt a student health record.')
+                return jsonify(error='Stored health details cannot be decrypted. Contact the system administrator; do not overwrite them.'),500
+            if not isinstance(health,dict):
+                app.logger.error('A student health record has an invalid decrypted payload.')
+                return jsonify(error='Stored health details are invalid. Contact the system administrator; do not overwrite them.'),500
+        if request.method=='GET':
+            updated_at=row['updated_at'] if row else None
+        else:
+            body=request.get_json(silent=True)
+            if not isinstance(body,dict) or not body:
+                return jsonify(error='Provide at least one health-record field to save.'),400
+            field_limits={
+                'allergies':1000,
+                'medical_conditions':2000,
+                'medication_notes':1500,
+                'emergency_contact_name':160,
+                'emergency_contact_phone':80,
+                'care_instructions':1500,
+            }
+            if set(body)-set(field_limits)-{'blood_group','consent_on_file'}:
+                return jsonify(error='The request contains unsupported health-record fields.'),400
+            updated=dict(health)
+            for field,maximum in field_limits.items():
+                if field in body:
+                    value=body[field]
+                    if not isinstance(value,str) or len(value.strip())>maximum:
+                        return jsonify(error=f'{field.replace("_"," ").title()} must be text no longer than {maximum} characters.'),400
+                    updated[field]=value.strip()
+            if 'blood_group' in body:
+                blood_group=body['blood_group']
+                if not isinstance(blood_group,str) or blood_group not in ('','A+','A-','B+','B-','AB+','AB-','O+','O-','Unknown'):
+                    return jsonify(error='Choose a valid blood group or Unknown.'),400
+                updated['blood_group']=blood_group
+            if 'consent_on_file' in body:
+                if not isinstance(body['consent_on_file'],bool):
+                    return jsonify(error='Consent on file must be confirmed as yes or no.'),400
+                updated['consent_on_file']=body['consent_on_file']
+            stamp=now()
+            encrypted=_student_health_cipher().encrypt(json.dumps(updated).encode()).decode()
+            c.execute(
+                'INSERT INTO student_health_records(student_id,encrypted_payload,updated_at,updated_by) VALUES(?,?,?,?) '
+                'ON CONFLICT(student_id) DO UPDATE SET encrypted_payload=excluded.encrypted_payload,updated_at=excluded.updated_at,updated_by=excluded.updated_by',
+                (str(student_id),encrypted,stamp,user['id']),
+            )
+            health=updated
+            updated_at=stamp
+        action='student_health_record_viewed' if request.method=='GET' else 'student_health_record_updated'
+        _write_audit(c,user,action,'student_health_record',str(student_id))
+    return jsonify(student_id=str(student_id),record=health,updated_at=updated_at)
+
+
+def _external_exam_candidate_json(conn, row):
+    student=json.loads(row['student_data'])
+    subjects=conn.execute(
+        'SELECT subject,grade,score,result_date FROM external_exam_subjects WHERE candidate_id=? ORDER BY subject',
+        (row['id'],),
+    ).fetchall()
+    return {
+        'id':row['id'],
+        'student_id':row['student_id'],
+        'student_name':str(student.get('full_name') or 'Unknown student'),
+        'admission_no':str(student.get('admission_no') or ''),
+        'class_name':str(student.get('class_arm_name') or student.get('level') or ''),
+        'exam_type':row['exam_type'],
+        'exam_year':row['exam_year'],
+        'candidate_number':row['candidate_number'] or '',
+        'exam_center':row['exam_center'],
+        'subjects':[dict(subject) for subject in subjects],
+        'created_at':row['created_at'],
+        'updated_at':row['updated_at'],
+    }
+
+
+@app.get('/api/external-exams')
+@admin_required
+def external_exam_list():
+    exam_type=str(request.args.get('type') or '').strip().upper()
+    if exam_type and exam_type not in ('WAEC','NECO','BECE'):
+        return jsonify(error='Choose WAEC, NECO or BECE.'),400
+    year_value=str(request.args.get('year') or '').strip()
+    if year_value:
+        try:
+            exam_year=int(year_value)
+        except ValueError:
+            return jsonify(error='Enter a valid examination year.'),400
+    else:
+        exam_year=None
+    clauses=["s.entity='Student'"]
+    params=[]
+    if exam_type:
+        clauses.append('c.exam_type=?')
+        params.append(exam_type)
+    if exam_year is not None:
+        clauses.append('c.exam_year=?')
+        params.append(exam_year)
+    with db() as c:
+        rows=c.execute(
+            'SELECT c.*,s.data AS student_data FROM external_exam_candidates c '
+            'JOIN records s ON s.id=c.student_id WHERE '+' AND '.join(clauses)+
+            ' ORDER BY c.exam_year DESC,c.exam_type,s.data LIMIT 1000',
+            params,
+        ).fetchall()
+        candidates=[_external_exam_candidate_json(c,row) for row in rows]
+    return jsonify(candidates)
+
+
+@app.post('/api/external-exams')
+@admin_required
+def external_exam_candidate_create():
+    user=current_user()
+    body=request.get_json(silent=True)
+    if not isinstance(body,dict):
+        return jsonify(error='Provide candidate details as a JSON object.'),400
+    allowed={'student_id','exam_type','exam_year','candidate_number','exam_center','subjects'}
+    if set(body)-allowed:
+        return jsonify(error='The request contains unsupported candidate fields.'),400
+    exam_type=str(body.get('exam_type') or '').strip().upper()
+    if exam_type not in ('WAEC','NECO','BECE'):
+        return jsonify(error='Choose WAEC, NECO or BECE.'),400
+    year_value=body.get('exam_year')
+    if isinstance(year_value,bool) or not re.fullmatch(r'\d{4}',str(year_value or '').strip()):
+        return jsonify(error='Enter a valid examination year.'),400
+    exam_year=int(year_value)
+    if exam_year<1990 or exam_year>datetime.now().year+2:
+        return jsonify(error='Examination year must be between 1990 and two years from now.'),400
+    student_id=str(body.get('student_id') or '').strip()
+    candidate_number=body.get('candidate_number') or ''
+    exam_center=body.get('exam_center') or ''
+    subjects=body.get('subjects')
+    if not isinstance(candidate_number,str) or not isinstance(exam_center,str):
+        return jsonify(error='Candidate number and examination centre must be text.'),400
+    candidate_number=candidate_number.strip()
+    exam_center=exam_center.strip()
+    if not student_id or len(candidate_number)>80 or len(exam_center)>200:
+        return jsonify(error='Choose a student and keep candidate number and centre within the allowed length.'),400
+    if not isinstance(subjects,list) or not subjects or len(subjects)>30:
+        return jsonify(error='Add between 1 and 30 registered subjects.'),400
+    normalized_subjects=[]
+    seen=set()
+    for subject in subjects:
+        if not isinstance(subject,str) or not subject.strip() or len(subject.strip())>80:
+            return jsonify(error='Each subject must be text no longer than 80 characters.'),400
+        value=subject.strip()
+        if value.casefold() in seen:
+            return jsonify(error=f'{value} is listed more than once.'),400
+        seen.add(value.casefold())
+        normalized_subjects.append(value)
+    candidate_number=candidate_number or None
+    with db() as c:
+        student=c.execute("SELECT id FROM records WHERE entity='Student' AND id=?",(student_id,)).fetchone()
+        if not student:
+            return jsonify(error='Student record not found.'),404
+        exists=c.execute(
+            'SELECT id FROM external_exam_candidates WHERE student_id=? AND exam_type=? AND exam_year=?',
+            (student_id,exam_type,exam_year),
+        ).fetchone()
+        if exists:
+            return jsonify(error='This student already has a candidate record for that examination and year.'),409
+        if candidate_number:
+            duplicate=c.execute(
+                'SELECT id FROM external_exam_candidates WHERE exam_type=? AND exam_year=? AND lower(candidate_number)=lower(?)',
+                (exam_type,exam_year,candidate_number),
+            ).fetchone()
+            if duplicate:
+                return jsonify(error='That candidate number is already assigned for this examination and year.'),409
+        candidate_id=str(uuid.uuid4())
+        stamp=now()
+        try:
+            c.execute(
+                'INSERT INTO external_exam_candidates(id,student_id,exam_type,exam_year,candidate_number,exam_center,created_by,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)',
+                (candidate_id,student_id,exam_type,exam_year,candidate_number,exam_center,user['id'],stamp,stamp),
+            )
+        except integrity_errors():
+            return jsonify(error='A candidate record with that student or candidate number already exists.'),409
+        for subject in normalized_subjects:
+            c.execute(
+                'INSERT INTO external_exam_subjects(id,candidate_id,subject,updated_at,updated_by) VALUES(?,?,?,?,?)',
+                (str(uuid.uuid4()),candidate_id,subject,stamp,user['id']),
+            )
+        row=c.execute(
+            'SELECT c.*,s.data AS student_data FROM external_exam_candidates c JOIN records s ON s.id=c.student_id WHERE c.id=?',
+            (candidate_id,),
+        ).fetchone()
+        output=_external_exam_candidate_json(c,row)
+        _write_audit(c,user,'external_exam_candidate_registered','external_exam_candidate',candidate_id,{'exam_type':exam_type,'exam_year':exam_year})
+    return jsonify(output),201
+
+
+@app.put('/api/external-exams/<candidate_id>/results')
+@admin_required
+def external_exam_results_update(candidate_id):
+    user=current_user()
+    body=request.get_json(silent=True)
+    if not isinstance(body,dict) or set(body)-{'results'}:
+        return jsonify(error='Provide results as a JSON object with no unsupported fields.'),400
+    results=body.get('results')
+    if not isinstance(results,list) or len(results)>30:
+        return jsonify(error='Provide a valid list of up to 30 examination subject results.'),400
+    with db() as c:
+        candidate=c.execute('SELECT id FROM external_exam_candidates WHERE id=?',(candidate_id,)).fetchone()
+        if not candidate:
+            return jsonify(error='External examination candidate not found.'),404
+        registered=c.execute(
+            'SELECT id,subject FROM external_exam_subjects WHERE candidate_id=?',
+            (candidate_id,),
+        ).fetchall()
+        subjects={row['subject'].casefold():row for row in registered}
+        seen=set()
+        stamp=now()
+        for result in results:
+            if not isinstance(result,dict):
+                return jsonify(error='Each result must be an object.'),400
+            subject=str(result.get('subject') or '').strip()
+            canonical=subjects.get(subject.casefold())
+            if not canonical:
+                return jsonify(error=f'{subject or "Unknown subject"} is not registered for this candidate.'),400
+            if subject.casefold() in seen:
+                return jsonify(error=f'{subject} is listed more than once.'),400
+            seen.add(subject.casefold())
+            grade=result.get('grade','')
+            if not isinstance(grade,str) or len(grade.strip())>20:
+                return jsonify(error='Grade must be text no longer than 20 characters.'),400
+            score_value=result.get('score')
+            if score_value in ('',None):
+                score=None
+            elif isinstance(score_value,bool):
+                return jsonify(error='Score must be a number from 0 to 100.'),400
+            else:
+                try:
+                    score=float(score_value)
+                except (TypeError,ValueError):
+                    return jsonify(error='Score must be a number from 0 to 100.'),400
+                if not 0<=score<=100:
+                    return jsonify(error='Score must be a number from 0 to 100.'),400
+            result_date=str(result.get('result_date') or '').strip()
+            if result_date and not _valid_iso_date(result_date):
+                return jsonify(error='Result date must use YYYY-MM-DD format.'),400
+            c.execute(
+                'UPDATE external_exam_subjects SET grade=?,score=?,result_date=?,updated_at=?,updated_by=? WHERE id=?',
+                (grade.strip(),score,result_date or None,stamp,user['id'],canonical['id']),
+            )
+        c.execute('UPDATE external_exam_candidates SET updated_at=? WHERE id=?',(stamp,candidate_id))
+        row=c.execute(
+            'SELECT c.*,s.data AS student_data FROM external_exam_candidates c JOIN records s ON s.id=c.student_id WHERE c.id=?',
+            (candidate_id,),
+        ).fetchone()
+        output=_external_exam_candidate_json(c,row)
+        _write_audit(c,user,'external_exam_results_updated','external_exam_candidate',candidate_id,{'count':len(results)})
+    return jsonify(output)
 
 
 @app.get('/api/boarding/overview')

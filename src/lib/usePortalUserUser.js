@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { base44 } from '@/api/base44Client';
 
-const KNOWN = ['admin', 'principal', 'teacher', 'bursar', 'librarian', 'boarding_staff', 'student', 'parent'];
+const KNOWN = ['admin', 'principal', 'teacher', 'bursar', 'librarian', 'boarding_staff', 'school_nurse', 'student', 'parent'];
 
 export default function usePortalUser() {
   const [state, setState] = useState({ user: null, role: null, status: 'active', loading: true });

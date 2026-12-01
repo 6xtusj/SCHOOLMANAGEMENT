@@ -2,7 +2,7 @@ import { Link, NavLink } from 'react-router-dom';
 import {
   LayoutDashboard, Users, GraduationCap, BookOpen, CalendarDays,
   ClipboardCheck, Wallet, Library, Settings, NotebookPen, UserCircle2,
-  BarChart3, FileText, MessageSquare, Bell, Landmark, Coins, BookMarked, ClipboardList, ShieldCheck, BedDouble
+  BarChart3, FileText, MessageSquare, Bell, Landmark, Coins, BookMarked, ClipboardList, ShieldCheck, BedDouble, HeartPulse
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 
@@ -37,6 +37,7 @@ export const NAV = {
     { group: 'Overview', items: [{ to: '/admin', label: 'Dashboard', icon: LayoutDashboard, end: true }] },
     { group: 'People', items: [
       { to: '/admin/students', label: 'Students', icon: GraduationCap },
+      { to: '/nurse', label: 'Medical & emergency records', icon: HeartPulse },
       { to: '/admin/staff', label: 'Staff & Assignments', icon: Users },
       { to: '/admin/accounts', label: 'Portal accounts', icon: UserCircle2 },
       { to: '/admin/admissions', label: 'Admission applications', icon: GraduationCap },
@@ -49,6 +50,7 @@ export const NAV = {
       { to: '/admin/academics', label: 'Classes & Subjects', icon: BookOpen },
       { to: '/admin/timetable', label: 'Timetable', icon: CalendarDays },
       { to: '/admin/results', label: 'Results & Approvals', icon: ClipboardCheck },
+      { to: '/admin/external-exams', label: 'WAEC, NECO & BECE', icon: ClipboardList },
       { to: '/admin/attendance', label: 'Attendance', icon: BarChart3 },
       { to: '/admin/staff-attendance', label: 'Staff attendance', icon: ClipboardCheck },
     ] },
@@ -63,6 +65,8 @@ export const NAV = {
     { group: 'School oversight', items: [
       { to: '/principal', label: 'Dashboard', icon: LayoutDashboard, end: true },
       { to: '/principal/students', label: 'Students & classes', icon: GraduationCap },
+      { to: '/nurse', label: 'Medical & emergency records', icon: HeartPulse },
+      { to: '/admin/external-exams', label: 'WAEC, NECO & BECE', icon: ClipboardList },
       { to: '/principal/staff', label: 'Staff & salaries', icon: Users },
       { to: '/principal/timetable', label: 'Class timetables', icon: CalendarDays },
       { to: '/principal/parents', label: 'Parents', icon: UserCircle2 },
@@ -107,6 +111,13 @@ export const NAV = {
       { to: '/boarding/attendance', label: 'Boarding roll-call', icon: ClipboardCheck },
       { to: '/boarding/leave', label: 'Leave requests', icon: NotebookPen },
       { to: '/boarding/incidents', label: 'Welfare & incidents', icon: ShieldCheck },
+      { to: '/account/profile', label: 'Profile & settings', icon: UserCircle2 },
+      { to: '/account/notifications', label: 'Notifications', icon: Bell },
+    ] },
+  ],
+  school_nurse: [
+    { group: 'Student care', items: [
+      { to: '/nurse', label: 'Health records', icon: HeartPulse, end: true },
       { to: '/account/profile', label: 'Profile & settings', icon: UserCircle2 },
       { to: '/account/notifications', label: 'Notifications', icon: Bell },
     ] },

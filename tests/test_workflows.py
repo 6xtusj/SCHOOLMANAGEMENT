@@ -6,6 +6,7 @@ import tempfile
 import unittest
 import uuid
 from pathlib import Path
+from datetime import datetime, timedelta
 from PIL import Image
 from flask.testing import FlaskClient
 from unittest.mock import patch
@@ -76,7 +77,15 @@ class WorkflowTests(unittest.TestCase):
         return user_id
 
     def login(self, email='admin@school.local', password='Admin123!'):
-        response = self.client.post('/api/auth/login', json={'email': email, 'password': password})
+        with patch.object(app, 'send_mail', return_value=(True, None)) as send_mail:
+            response = self.client.post('/api/auth/login', json={'email': email, 'password': password})
+            challenge = response.get_json() or {}
+            if challenge.get('mfa_required'):
+                code = re.findall(r'(?<!\d)\d{6}(?!\d)', send_mail.call_args.args[2])[0]
+                response = self.client.post('/api/auth/mfa/verify', json={
+                    'challenge_id': challenge['challenge_id'],
+                    'code': code,
+                })
         self.assertEqual(response.status_code, 200, response.get_json())
         return response
 
@@ -222,6 +231,190 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(same_origin.status_code,200,same_origin.get_json())
         self.assertEqual(self.client.get('/healthz').headers.get('X-Content-Type-Options'),'nosniff')
         self.assertEqual(self.client.get('/healthz').headers.get('X-Frame-Options'),'DENY')
+
+    def test_privileged_login_requires_single_use_email_mfa_code(self):
+        with patch.object(app,'send_mail',return_value=(True,None)) as send_mail:
+            challenge=self.client.post('/api/auth/login',json={
+                'email':'admin@school.local','password':'Admin123!',
+            })
+        self.assertEqual(challenge.status_code,200,challenge.get_json())
+        payload=challenge.get_json()
+        self.assertTrue(payload['mfa_required'])
+        self.assertIn('@',payload['email_hint'])
+        with self.client.session_transaction() as browser_session:
+            self.assertNotIn('user_id',browser_session)
+        code=re.findall(r'(?<!\d)\d{6}(?!\d)',send_mail.call_args.args[2])[0]
+        rejected=self.client.post('/api/auth/mfa/verify',json={
+            'challenge_id':payload['challenge_id'],'code':'000000',
+        })
+        self.assertEqual(rejected.status_code,400)
+        verified=self.client.post('/api/auth/mfa/verify',json={
+            'challenge_id':payload['challenge_id'],'code':code,
+        })
+        self.assertEqual(verified.status_code,200,verified.get_json())
+        self.assertEqual(verified.get_json()['user']['role'],'admin')
+        replay=self.client.post('/api/auth/mfa/verify',json={
+            'challenge_id':payload['challenge_id'],'code':code,
+        })
+        self.assertEqual(replay.status_code,400)
+
+    def test_public_auth_requests_are_rate_limited_and_resend_is_non_enumerating(self):
+        for _ in range(4):
+            self.assertEqual(self.client.post('/api/auth/password/request',json={
+                'email':'unknown@school.test',
+            }).status_code,200)
+        bucket='auth-password-request:identity:'+app.sha256('unknown@school.test'.encode()).hexdigest()
+        with app.db() as conn:
+            count=conn.execute('SELECT COUNT(*) AS count FROM api_rate_limit_events WHERE bucket=?',(bucket,)).fetchone()['count']
+        self.assertEqual(count,3)
+
+        with patch.object(app,'send_mail',return_value=(True,None)):
+            known=self.client.post('/api/auth/resend',json={'email':'admin@school.local'})
+        unknown=self.client.post('/api/auth/resend',json={'email':'missing@school.test'})
+        self.assertEqual(known.status_code,200)
+        self.assertEqual(unknown.status_code,200)
+        self.assertEqual(known.get_json(),unknown.get_json())
+
+    def test_student_health_records_are_encrypted_and_nurse_owned_with_admin_fallback(self):
+        student_id=str(uuid.uuid4())
+        with app.db() as conn:
+            self.add_record(conn,'Student',{
+                'full_name':'Health Test Student',
+                'admission_no':'SCH/2026/010',
+                'class_arm_name':'JSS 1A',
+            },student_id)
+        self.login()
+        students=self.client.get('/api/health/students?q=health%20test')
+        self.assertEqual(students.status_code,200,students.get_json())
+        self.assertEqual(students.get_json()['items'][0]['id'],student_id)
+        saved=self.client.put(f'/api/health/records/{student_id}',json={
+            'allergies':'Groundnut allergy',
+            'emergency_contact_name':'Guardian Name',
+            'emergency_contact_phone':'08012345678',
+            'consent_on_file':True,
+        })
+        self.assertEqual(saved.status_code,200,saved.get_json())
+        self.assertEqual(saved.get_json()['record']['allergies'],'Groundnut allergy')
+        with app.db() as conn:
+            encrypted=conn.execute(
+                'SELECT encrypted_payload FROM student_health_records WHERE student_id=?',
+                (student_id,),
+            ).fetchone()['encrypted_payload']
+        self.assertNotIn('Groundnut',encrypted)
+        self.assertEqual(self.client.put(f'/api/health/records/{student_id}',json={
+            'unapproved_field':'should not save',
+        }).status_code,400)
+
+        self.add_account('nurse@school.test','school_nurse')
+        self.add_account('teacher.health@school.test','teacher')
+        self.client.post('/api/auth/logout')
+        self.login('nurse@school.test',self.password)
+        viewed=self.client.get(f'/api/health/records/{student_id}')
+        self.assertEqual(viewed.status_code,200,viewed.get_json())
+        self.assertEqual(viewed.get_json()['record']['allergies'],'Groundnut allergy')
+
+        self.client.post('/api/auth/logout')
+        self.login('teacher.health@school.test',self.password)
+        self.assertEqual(self.client.get('/api/health/students').status_code,403)
+        self.client.post('/api/auth/logout')
+        self.login()
+        self.assertEqual(self.client.get('/api/health/students').status_code,403)
+
+    def test_student_csv_import_requires_preview_and_rejects_duplicates(self):
+        self.login()
+        csv_text='admission_no,full_name,level,gender\nCSV/001,Imported Student,JSS 1,Female\n'
+        preview=self.client.post('/api/admin/imports/preview',json={
+            'entity':'Student','csv':csv_text,
+        })
+        self.assertEqual(preview.status_code,201,preview.get_json())
+        self.assertEqual(preview.get_json()['valid_count'],1)
+        with app.db() as conn:
+            encrypted=conn.execute(
+                'SELECT encrypted_payload FROM school_import_previews WHERE id=?',
+                (preview.get_json()['preview_id'],),
+            ).fetchone()['encrypted_payload']
+        self.assertNotIn('Imported Student',encrypted)
+        committed=self.client.post('/api/admin/imports/commit',json={
+            'preview_id':preview.get_json()['preview_id'],
+        })
+        self.assertEqual(committed.status_code,200,committed.get_json())
+        self.assertEqual(committed.get_json()['imported'],1)
+        with app.db() as conn:
+            self.add_record(conn,'Student',{'full_name':'=1+1','level':'JSS 1'})
+        exported=self.client.get('/api/admin/exports/Student')
+        self.assertEqual(exported.status_code,200)
+        self.assertIn("'=1+1",exported.get_data(as_text=True))
+        staff_csv='full_name,email,role,active\nNurse Profile,nurse.profile@school.test,school_nurse,true\n'
+        staff_preview=self.client.post('/api/admin/imports/preview',json={
+            'entity':'StaffProfile','csv':staff_csv,
+        })
+        self.assertEqual(staff_preview.status_code,201,staff_preview.get_json())
+        staff_import=self.client.post('/api/admin/imports/commit',json={
+            'preview_id':staff_preview.get_json()['preview_id'],
+        })
+        self.assertEqual(staff_import.status_code,200,staff_import.get_json())
+        with app.db() as conn:
+            profiles=conn.execute("SELECT data FROM records WHERE entity='StaffProfile'").fetchall()
+        nurse_profile=next(
+            (json.loads(row['data']) for row in profiles
+             if json.loads(row['data']).get('email')=='nurse.profile@school.test'),
+            None,
+        )
+        self.assertIsNotNone(nurse_profile)
+        self.assertEqual(nurse_profile['role'],'school_nurse')
+        duplicate=self.client.post('/api/admin/imports/preview',json={
+            'entity':'Student','csv':csv_text,
+        })
+        self.assertEqual(duplicate.status_code,400)
+        self.assertIn('already in use',duplicate.get_json()['errors'][0])
+        expired=self.client.post('/api/admin/imports/commit',json={
+            'preview_id':preview.get_json()['preview_id'],
+        })
+        self.assertEqual(expired.status_code,410)
+
+    def test_external_exam_candidates_and_results_are_restricted_and_deduplicated(self):
+        student_id=str(uuid.uuid4())
+        with app.db() as conn:
+            self.add_record(conn,'Student',{
+                'full_name':'Exam Candidate',
+                'admission_no':'SCH/2026/011',
+                'level':'SS 3',
+            },student_id)
+        self.login()
+        created=self.client.post('/api/external-exams',json={
+            'student_id':student_id,
+            'exam_type':'WAEC',
+            'exam_year':2026,
+            'candidate_number':'WAEC-001',
+            'exam_center':'Lagos Centre',
+            'subjects':['Mathematics','English Language'],
+        })
+        self.assertEqual(created.status_code,201,created.get_json())
+        candidate_id=created.get_json()['id']
+        self.assertEqual(len(created.get_json()['subjects']),2)
+        duplicate=self.client.post('/api/external-exams',json={
+            'student_id':student_id,'exam_type':'WAEC','exam_year':2026,
+            'subjects':['Mathematics'],
+        })
+        self.assertEqual(duplicate.status_code,409)
+        invalid=self.client.put(f'/api/external-exams/{candidate_id}/results',json={
+            'results':[{'subject':'Physics','grade':'A1'}],
+        })
+        self.assertEqual(invalid.status_code,400)
+        saved=self.client.put(f'/api/external-exams/{candidate_id}/results',json={
+            'results':[{'subject':'Mathematics','grade':'A1','score':92,'result_date':'2026-09-10'}],
+        })
+        self.assertEqual(saved.status_code,200,saved.get_json())
+        mathematics=next(subject for subject in saved.get_json()['subjects'] if subject['subject']=='Mathematics')
+        self.assertEqual(mathematics['grade'],'A1')
+        listed=self.client.get('/api/external-exams?type=WAEC&year=2026')
+        self.assertEqual(listed.status_code,200,listed.get_json())
+        self.assertEqual(len(listed.get_json()),1)
+
+        self.add_account('exam.teacher@school.test','teacher')
+        self.client.post('/api/auth/logout')
+        self.login('exam.teacher@school.test',self.password)
+        self.assertEqual(self.client.get('/api/external-exams').status_code,403)
 
     def test_registration_requires_strong_password_and_verified_email(self):
         weak=self.client.post('/api/auth/register',json={'email':'weak@school.test','password':'short'})
@@ -1460,12 +1653,43 @@ class WorkflowTests(unittest.TestCase):
             })
         self.assertEqual(scheduled.status_code, 200, scheduled.get_json())
         self.assertFalse(scheduled.get_json()['email_sent'])
+        updated_slip = self.client.get(f'/api/admissions/slip?token={token}')
+        self.assertEqual(updated_slip.status_code, 200)
+        self.assertEqual(updated_slip.get_json()['print_expires_on'], '2027-02-15')
         admitted = self.client.post(f'/api/admissions/{application_id}/decision', json={'action': 'passed'})
         self.assertEqual(admitted.status_code, 200, admitted.get_json())
         with app.db() as conn:
             student = json.loads(conn.execute('SELECT data FROM records WHERE id=? AND entity=?', (admitted.get_json()['student_id'], 'Student')).fetchone()['data'])
         self.assertEqual(student['class_arm_id'], arm_ids[1])
         self.assertEqual(student['full_name'], application['student_name'])
+
+    def test_admission_print_link_expires_thirty_days_after_exam(self):
+        self.login()
+        with app.db() as conn:
+            self.add_record(conn, 'ClassArm', {
+                'level': 'JSS 1', 'track': '', 'display_name': 'JSS 1 A', 'active': True,
+            })
+        configured = self.client.post('/api/admin/public-site', json={
+            'admissions_open': True, 'admission_date': '2027-01-15',
+            'admission_time': '09:00', 'admission_venue': 'School examination hall',
+        })
+        self.assertEqual(configured.status_code, 200, configured.get_json())
+        with patch.object(app, 'send_mail', return_value=(False, 'Email is not configured.')):
+            created = self.client.post('/api/admissions', json={
+                'student_name': 'New Applicant', 'date_of_birth': '2013-04-15',
+                'gender': 'Female', 'requested_level': 'JSS 1', 'guardian_name': 'Guardian',
+                'guardian_phone': '08000000000', 'guardian_email': 'guardian@school.test',
+                'address': 'Test address',
+            })
+        self.assertEqual(created.status_code, 201, created.get_json())
+        self.assertEqual(created.get_json()['print_expires_on'], '2027-02-14')
+        with app.db() as conn:
+            conn.execute(
+                'UPDATE admission_applications SET exam_date=? WHERE reference=?',
+                ((datetime.now().date() - timedelta(days=31)).isoformat(), created.get_json()['reference']),
+            )
+        expired = self.client.get(f"/api/admissions/slip?token={created.get_json()['print_token']}")
+        self.assertEqual(expired.status_code, 410)
 
     def test_admin_can_update_public_homepage_content(self):
         self.login()

@@ -14,6 +14,9 @@ export default function Login() {
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
+  const [mfaChallenge, setMfaChallenge] = useState(null);
+  const [mfaCode, setMfaCode] = useState("");
+  const [localMfaCode, setLocalMfaCode] = useState("");
   // Post-login destination (e.g. the MCP OAuth consent page sends users here
   // with returnTo so the grant flow can resume). Same-origin paths only.
   const returnTo = safeReturnTo('/workspace');
@@ -23,10 +26,44 @@ export default function Login() {
     setError("");
     setLoading(true);
     try {
-      await base44.auth.loginViaEmailPassword(email, password);
+      const result = await base44.auth.loginViaEmailPassword(email, password);
+      if (result?.mfa_required) {
+        setMfaChallenge(result);
+        setLocalMfaCode(result.local_mfa_code || "");
+        setMfaCode("");
+        return;
+      }
       window.location.href = returnTo;
     } catch (err) {
       setError(err.message || "Invalid email or password");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleMfaVerify = async (e) => {
+    e.preventDefault();
+    setError("");
+    setLoading(true);
+    try {
+      await base44.auth.verifyLoginOtp(mfaChallenge.challenge_id, mfaCode);
+      window.location.href = returnTo;
+    } catch (err) {
+      setError(err.message || "The sign-in code is invalid or expired.");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleMfaResend = async () => {
+    setError("");
+    setLoading(true);
+    try {
+      const result = await base44.auth.resendLoginOtp(mfaChallenge.challenge_id);
+      setLocalMfaCode(result.local_mfa_code || "");
+      setMfaCode("");
+    } catch (err) {
+      setError(err.message || "Could not resend the sign-in code.");
     } finally {
       setLoading(false);
     }
@@ -79,7 +116,34 @@ export default function Login() {
         </div>
       )}
 
-      <form onSubmit={handleSubmit} className="space-y-4">
+      {mfaChallenge ? (
+        <form onSubmit={handleMfaVerify} className="space-y-4">
+          <p className="text-sm text-muted-foreground">A sign-in code was sent to {mfaChallenge.email_hint}. Enter it to continue.</p>
+          {localMfaCode && <p role="status" className="rounded-md border p-3 text-sm">Local development code: <strong>{localMfaCode}</strong></p>}
+          <div className="space-y-2">
+            <Label htmlFor="mfa-code">Six-digit email code</Label>
+            <Input
+              id="mfa-code"
+              type="text"
+              inputMode="numeric"
+              autoComplete="one-time-code"
+              pattern="[0-9]{6}"
+              maxLength={6}
+              value={mfaCode}
+              onChange={(e) => setMfaCode(e.target.value.replace(/\D/g, "").slice(0, 6))}
+              autoFocus
+              required
+            />
+          </div>
+          <Button type="submit" className="w-full h-12 font-medium" disabled={loading || mfaCode.length !== 6}>
+            {loading ? "Verifying…" : "Verify and sign in"}
+          </Button>
+          <div className="flex justify-between gap-3 text-sm">
+            <button type="button" className="text-primary hover:underline" onClick={handleMfaResend} disabled={loading}>Resend code</button>
+            <button type="button" className="text-muted-foreground hover:underline" onClick={() => { setMfaChallenge(null); setMfaCode(""); setLocalMfaCode(""); setError(""); }}>Use another account</button>
+          </div>
+        </form>
+      ) : <form onSubmit={handleSubmit} className="space-y-4">
         <div className="space-y-2">
           <Label htmlFor="email">Email</Label>
           <div className="relative">
@@ -128,7 +192,7 @@ export default function Login() {
             "Log in"
           )}
         </Button>
-      </form>
+      </form>}
     </AuthLayout>
   );
 }

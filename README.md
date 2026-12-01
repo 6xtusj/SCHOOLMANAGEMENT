@@ -8,9 +8,21 @@ This repository contains a React/Vite school-management interface served by a Fl
 - **Academic calendar:** Admin → Settings lets administrators create dated academic sessions and First, Second and Third Terms, manage break/holiday and examination dates, select the current term and advance its stage. The current period feeds results, fees, dashboards and report cards. Teachers can enter results only while the current term is open or in the examination stage. Finishing a term clears it as the current term while retaining its session and historical records.
 - **Bursary:** fee schedules, payment records, fee-status reports, receipt review, payroll, school bank accounts, Paystack setup and gateway reconciliation. Paystack checkout is available to families only after Bursary configures the school key.
 - **Students and families:** Parent access is limited to children explicitly linked to their account/email; a class assignment does not make every student a teacher's child. Students can generate their ID card from Profile & Settings.
-- **Other portals:** Principal oversight and approvals, teacher attendance/results/timetable, student/parent finance and report cards, and library management.
+- **Other portals:** Principal oversight and approvals, teacher attendance/results/timetable, student/parent finance and report cards, library management, and restricted School Nurse health records.
 
 The backend enforces role permissions and validates sensitive writes. Only Bursary can propose fees or record student payments; the Principal approves fee and salary proposals. Admin finance is read-only oversight. Repeated pending fee submissions with the same payload reuse the existing request. Submitted bank-transfer receipts do not become ledger payments until Bursary approves them.
+
+Admin, Principal, Bursar and School Nurse accounts must verify a one-time email code at sign-in. Production sign-in fails closed if the configured email provider cannot deliver the code; configure and test school email before enabling staff accounts.
+
+### Student health and emergency records
+
+Invite a staff account with the **school_nurse** role for the dedicated health-record portal. It requires email-code MFA. Admin and Principal access is a fallback only while no active School Nurse account exists; suspend or deactivate the nurse account during a period without nurse coverage to enable that fallback. Health details are stored in a separate encrypted table and are not included in general student records or CSV exports. Reads and updates are audit logged. Store only information needed for student care, obtain and document the appropriate consent or other lawful basis, and establish retention, access-review and incident-response procedures before entering real health data. Keep the production `SECRET_KEY` stable; changing it without a planned key migration makes encrypted health details unreadable.
+
+### CSV import and external examinations
+
+Admin can import or export student and staff records from the relevant register pages. Imports are limited to 500 rows and 1 MB per file, validate columns and duplicates, and require a successful preview before commit. Student admission numbers can be generated during import; use the class-arm ID from the school setup for class placement. CSV exports contain personal information and must be transferred and stored securely.
+
+Admin and Principal can register candidates and manually record WAEC, NECO and BECE subjects/results from the external-examination page. These are school-maintained records; the app does not submit candidates or verify results with the examination bodies.
 
 ### Boarding schools
 
@@ -101,6 +113,10 @@ Netlify can host only the React frontend; the Flask API and storage must remain 
 
 ### PostgreSQL backups
 
+For a Neon production database, configure Neon-managed backups on the production **root branch**. In the Neon Console open **Backup & restore → Edit schedule** and enable a daily schedule with retention appropriate to the school's recovery objectives (up to 35 days for scheduled snapshots under current Neon documentation). Automated schedules are plan-dependent and incur snapshot storage charges; confirm availability and pricing for the school's plan. Also confirm the project's point-in-time restore history window. This app does not change Neon project settings automatically.
+
+At least quarterly, rehearse a restore into a separate branch or empty test database. Before any production restore, stop school data entry, inspect the intended recovery point, confirm the restore target and its branch-wide impact, then restore and verify login, student, academic, finance and uploaded-file records before a controlled cutover. A Neon point-in-time restore overwrites the selected branch rather than merging data; it affects all databases on that branch. Neon preserves the pre-restore branch state for rollback. See Neon's [Backup & restore guide](https://neon.com/docs/guides/backup-restore) and [Instant restore guide](https://neon.com/docs/postgres/backup-restore/branch-restore).
+
 Install PostgreSQL client tools (`pg_dump` and `pg_restore`) and set `DATABASE_URL` to the intended database. Store backups off-host:
 
 ```powershell
@@ -140,5 +156,6 @@ The one-time migration updates the existing password hash and invalidates prior 
 - A live Neon connection, Render deployment, backup restore, and real Paystack sandbox/live transaction must be verified in the target environment; local tests cannot confirm these external services.
 - Paystack credentials are school-owned. Keep checkout disabled until Bursary configures a key and the school's test flow is verified.
 - The application does not provide offline-first data entry or automatic conflict resolution.
+- Frontend pages are code-split and loaded on demand to reduce initial downloads; school records are not persisted for offline use.
 - Upload validation is not antivirus scanning. Apply appropriate document scanning, retention and privacy controls at the hosting/storage layer.
 - A single-VM SQLite deployment is not a substitute for managed database backups or high availability.

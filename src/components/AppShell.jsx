@@ -54,7 +54,7 @@ export default function AppShell({ role, children, boardingEnabled }) {
     document.title = school || 'School Portal';
   }, [school]);
 
-  const portalPath = (roleName) => ({ admin: '/admin', principal: '/principal', teacher: '/teacher', bursar: '/bursary', librarian: '/library', boarding_staff: '/boarding', parent: '/parent', student: '/student' }[roleName] || '/workspace');
+  const portalPath = (roleName) => ({ admin: '/admin', principal: '/principal', teacher: '/teacher', bursar: '/bursary', librarian: '/library', boarding_staff: '/boarding', school_nurse: '/nurse', parent: '/parent', student: '/student' }[roleName] || '/workspace');
   const showBoarding = boardingEnabled ?? ['boarding_only','day_boarding'].includes(boardingMode);
 
   const switchPortal = async (nextRole) => {

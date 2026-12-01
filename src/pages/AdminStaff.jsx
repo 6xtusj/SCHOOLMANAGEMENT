@@ -9,6 +9,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { items, sortArms } from '@/lib/school';
 import { useAuth } from '@/lib/AuthContext';
 import StaffPrivilegesPanel from '@/components/admin/StaffPrivilegesPanel';
+import CsvImportExport from '@/components/admin/CsvImportExport';
 
 export default function AdminStaff() {
   const { user } = useAuth();
@@ -62,6 +63,7 @@ export default function AdminStaff() {
           />
         </TabsContent>
         <TabsContent value="staff">
+          <CsvImportExport entity="StaffProfile" onComplete={loadStaff} />
           <StaffList staff={staff} reload={loadStaff} />
         </TabsContent>
         {user?.is_primary_admin && <TabsContent value="accounts"><PortalAccounts /></TabsContent>}

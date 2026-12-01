@@ -39,6 +39,7 @@
         "bursar",
         "librarian",
         "staff",
+        "school_nurse",
         "admin"
       ],
       "default": "teacher"
