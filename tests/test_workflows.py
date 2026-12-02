@@ -264,10 +264,20 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(self.client.get('/healthz').headers.get('X-Content-Type-Options'),'nosniff')
         self.assertEqual(self.client.get('/healthz').headers.get('X-Frame-Options'),'DENY')
 
+    def test_admin_login_does_not_require_email_mfa_code(self):
+        with patch.object(app,'send_mail',return_value=(True,None)) as send_mail:
+            response=self.client.post('/api/auth/login',json={
+                'email':'admin@school.local','password':'Admin123!',
+            })
+        self.assertEqual(response.status_code,200,response.get_json())
+        self.assertNotIn('mfa_required',response.get_json())
+        self.assertEqual(response.get_json()['user']['role'],'admin')
+        send_mail.assert_not_called()
+
     def test_privileged_login_requires_single_use_email_mfa_code(self):
         with patch.object(app,'send_mail',return_value=(True,None)) as send_mail:
             challenge=self.client.post('/api/auth/login',json={
-                'email':'admin@school.local','password':'Admin123!',
+                'email':'principal@school.test','password':self.password,
             })
         self.assertEqual(challenge.status_code,200,challenge.get_json())
         payload=challenge.get_json()
@@ -284,7 +294,7 @@ class WorkflowTests(unittest.TestCase):
             'challenge_id':payload['challenge_id'],'code':code,
         })
         self.assertEqual(verified.status_code,200,verified.get_json())
-        self.assertEqual(verified.get_json()['user']['role'],'admin')
+        self.assertEqual(verified.get_json()['user']['role'],'principal')
         replay=self.client.post('/api/auth/mfa/verify',json={
             'challenge_id':payload['challenge_id'],'code':code,
         })

@@ -126,7 +126,7 @@ def password_policy_error(password):
     return None
 
 
-PRIVILEGED_MFA_ROLES = {'admin', 'principal', 'bursar', 'school_nurse'}
+PRIVILEGED_MFA_ROLES = {'principal', 'bursar', 'school_nurse'}
 
 
 def consume_request_rate_limit(action, email=None, identity_limit=10, ip_limit=60, window_minutes=60):

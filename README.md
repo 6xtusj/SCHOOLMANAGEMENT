@@ -12,7 +12,7 @@ This repository contains a React/Vite school-management interface served by a Fl
 
 The backend enforces role permissions and validates sensitive writes. Only Bursary can propose fees or record student payments; the Principal approves fee and salary proposals. Admin finance is read-only oversight. Repeated pending fee submissions with the same payload reuse the existing request. Submitted bank-transfer receipts do not become ledger payments until Bursary approves them.
 
-Admin, Principal, Bursar and School Nurse accounts must verify a one-time email code at sign-in. Production sign-in fails closed if the configured email provider cannot deliver the code; configure and test school email before enabling staff accounts.
+Principal, Bursar and School Nurse accounts must verify a one-time email code at sign-in. Admin accounts sign in with email and password directly. Production sign-in for MFA-enabled roles fails closed if the configured email provider cannot deliver the code; configure and test school email before enabling those staff accounts.
 
 All portal roles can change their login email from **Profile & settings → Login email address**. The account holder must re-enter the current password and verify a code sent to the new address. This is separate from changing contact details on a student or staff record.
 
