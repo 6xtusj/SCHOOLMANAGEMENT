@@ -14,6 +14,8 @@ The backend enforces role permissions and validates sensitive writes. Only Bursa
 
 Admin, Principal, Bursar and School Nurse accounts must verify a one-time email code at sign-in. Production sign-in fails closed if the configured email provider cannot deliver the code; configure and test school email before enabling staff accounts.
 
+All portal roles can change their login email from **Profile & settings → Login email address**. The account holder must re-enter the current password and verify a code sent to the new address. This is separate from changing contact details on a student or staff record.
+
 ### Student health and emergency records
 
 Invite a staff account with the **school_nurse** role for the dedicated health-record portal. It requires email-code MFA. Admin and Principal access is a fallback only while no active School Nurse account exists; suspend or deactivate the nurse account during a period without nurse coverage to enable that fallback. Health details are stored in a separate encrypted table and are not included in general student records or CSV exports. Reads and updates are audit logged. Store only information needed for student care, obtain and document the appropriate consent or other lawful basis, and establish retention, access-review and incident-response procedures before entering real health data. Keep the production `SECRET_KEY` stable; changing it without a planned key migration makes encrypted health details unreadable.

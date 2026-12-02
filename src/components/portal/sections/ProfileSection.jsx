@@ -68,10 +68,9 @@ export default function ProfileSection({ student, settings, profile, user, staff
 
   const requestEmailChange = async () => {
     setEmailBusy(true); setEmailError(''); setEmailMessage('');
+    setRequestId(''); setCode('');
     try {
-      const response = await fetch('/api/account/email-change/request', { method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ new_email: newEmail, password }) });
-      const result = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(result.error || 'Could not send verification code.');
+      const result = await base44.auth.requestEmailChange(newEmail, password);
       setRequestId(result.request_id); setEmailMessage(`Verification code sent to ${newEmail}. It expires in 15 minutes.`);
     } catch (error) { setEmailError(error.message); }
     finally { setEmailBusy(false); }
@@ -85,9 +84,7 @@ export default function ProfileSection({ student, settings, profile, user, staff
   const verifyEmailChange = async () => {
     setEmailBusy(true); setEmailError(''); setEmailMessage('');
     try {
-      const response = await fetch('/api/account/email-change/verify', { method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ request_id: requestId, code }) });
-      const result = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(result.error || 'Email verification failed.');
+      await base44.auth.verifyEmailChange(requestId, code);
       setEmailMessage('Email changed successfully. Reloading your account…');
       window.location.reload();
     } catch (error) { setEmailError(error.message); }
@@ -144,9 +141,9 @@ export default function ProfileSection({ student, settings, profile, user, staff
         <section className="surface space-y-3 p-5">
           <div className="flex items-center gap-2"><Mail className="h-4 w-4 text-primary" /><h2 className="text-sm font-semibold">Login email address</h2></div>
           <p className="text-xs text-muted-foreground">Current email: <strong className="text-foreground">{user?.email || 'Unavailable'}</strong>. Changing it requires your current password and a verification code sent to the new address.</p>
-          <div className="grid gap-3 sm:grid-cols-2"><Field label="New email address" value={newEmail} onChange={setNewEmail} type="email" /><Field label="Current password" value={password} onChange={setPassword} type="password" /></div>
-          <Button variant="outline" size="sm" onClick={requestEmailChange} disabled={emailBusy || !newEmail.trim() || !password}>{emailBusy && <Loader2 className="mr-2 h-4 w-4 animate-spin" />} Send verification code</Button>
-          {requestId && <div className="flex flex-wrap items-end gap-2"><div className="min-w-[180px] flex-1"><Field label="Verification code" value={code} onChange={setCode} placeholder="6-digit code" /></div><Button size="sm" onClick={verifyEmailChange} disabled={emailBusy || code.trim().length < 6}><ShieldCheck className="mr-2 h-4 w-4" /> Verify and change email</Button></div>}
+          <div className="grid gap-3 sm:grid-cols-2"><Field label="New email address" value={newEmail} onChange={(value) => { setNewEmail(value); setRequestId(''); setCode(''); setEmailMessage(''); setEmailError(''); }} type="email" /><Field label="Current password" value={password} onChange={setPassword} type="password" /></div>
+          <Button type="button" variant="outline" size="sm" onClick={requestEmailChange} disabled={emailBusy || !newEmail.trim() || !password}>{emailBusy && <Loader2 className="mr-2 h-4 w-4 animate-spin" />} Send verification code</Button>
+          {requestId && <div className="flex flex-wrap items-end gap-2"><div className="min-w-[180px] flex-1"><Field label="Verification code" value={code} onChange={setCode} placeholder="6-digit code" /></div><Button type="button" size="sm" onClick={verifyEmailChange} disabled={emailBusy || code.trim().length < 6}><ShieldCheck className="mr-2 h-4 w-4" /> Verify and change email</Button></div>}
           {emailMessage && <p role="status" className="text-xs text-success">{emailMessage}</p>}{emailError && <p role="alert" className="text-xs text-destructive">{emailError}</p>}
         </section>
         {canManageBankDetails && <section className="surface space-y-3 p-5"><div><h2 className="text-sm font-semibold">My payment details</h2><p className="text-xs text-muted-foreground">You can correct or change your salary bank details here. Changes are encrypted and sent to the Bursary for review; your current approved details remain in use until the Bursary approves the update.</p></div>{bankDetails.pending_change && <p className="rounded-md bg-warning/10 p-3 text-xs text-warning">A bank-detail change is waiting for Bursary review. You will be notified when it is approved or rejected.</p>}<div className="grid gap-3 sm:grid-cols-2"><Field label="Bank name" value={bankDetails.bank_name} onChange={v => setBankDetails(x => ({ ...x, bank_name: v }))} placeholder="Bank name" disabled={!!bankDetails.pending_change}/><Field label="Account name" value={bankDetails.account_name} onChange={v => setBankDetails(x => ({ ...x, account_name: v }))} placeholder="Name on bank account" disabled={!!bankDetails.pending_change}/><Field label="10-digit account number" value={bankDetails.account_number} onChange={v => setBankDetails(x => ({ ...x, account_number: v.replace(/\D/g, '').slice(0, 10) }))} placeholder="0123456789" disabled={!!bankDetails.pending_change}/></div><Button size="sm" variant="outline" onClick={saveBankDetails} disabled={bankBusy || !!bankDetails.pending_change || !bankDetails.bank_name.trim() || !bankDetails.account_name.trim() || !/^\d{10}$/.test(bankDetails.account_number)}>{bankBusy && <Loader2 className="mr-2 h-4 w-4 animate-spin"/>}{bankDetails.pending_change ? 'Awaiting Bursary review' : 'Submit bank-detail change'}</Button>{bankMessage && <p role="status" className="text-xs text-success">{bankMessage}</p>}{bankError && <p role="alert" className="text-xs text-destructive">{bankError}</p>}</section>}

@@ -264,6 +264,10 @@ def _read_paystack_config():
     return {'secret_key': secret, 'key_mode': row['key_mode'], 'updated_at': row['updated_at']}
 
 
+class EmailProviderConfigDecryptionError(RuntimeError):
+    pass
+
+
 def _read_email_provider_config():
     with db() as c:
         row = c.execute('SELECT config_encrypted FROM email_provider_config WHERE id=1').fetchone()
@@ -271,7 +275,10 @@ def _read_email_provider_config():
         try:
             return json.loads(_email_config_cipher().decrypt(row['config_encrypted'].encode()))
         except (InvalidToken, json.JSONDecodeError) as exc:
-            raise RuntimeError('Saved email provider settings cannot be decrypted. Keep the same SECRET_KEY used when they were saved.') from exc
+            raise EmailProviderConfigDecryptionError(
+                'Saved email provider settings cannot be decrypted. Restore the original SECRET_KEY in Render, '
+                'or reset the saved settings and enter the provider credentials again.'
+            ) from exc
     return {}
 
 
@@ -2049,7 +2056,11 @@ def admin_email_deliveries():
 @app.get('/api/admin/email-settings')
 @role_required('admin')
 def admin_email_settings():
-    config = _effective_email_config()
+    try:
+        config = _effective_email_config()
+    except EmailProviderConfigDecryptionError as exc:
+        app.logger.warning('Saved email provider configuration cannot be decrypted.')
+        return jsonify(error=str(exc)), 409
     return jsonify({
         'provider': config.get('provider', 'smtp'),
         'sender_email': config.get('sender_email', ''),
@@ -2124,7 +2135,11 @@ def admin_save_email_settings():
     body = request.get_json(silent=True) or {}
     if not isinstance(body, dict):
         return jsonify(error='Email settings must be a JSON object.'), 400
-    config = _effective_email_config()
+    try:
+        config = _effective_email_config()
+    except EmailProviderConfigDecryptionError as exc:
+        app.logger.warning('Email settings were not saved because the existing configuration cannot be decrypted.')
+        return jsonify(error=str(exc)), 409
     provider = str(body.get('provider', config.get('provider', 'smtp'))).strip().lower()
     if provider not in ('smtp', 'brevo', 'resend', 'gmail'):
         return jsonify(error='Choose SMTP, Brevo, Resend, or Gmail API.'), 400
@@ -2177,11 +2192,14 @@ def admin_send_test_email():
         return jsonify(error='Enter a valid email address for the test message.'), 400
     try:
         base = public_base_url()
+        cfg = smtp_config()
+    except EmailProviderConfigDecryptionError as exc:
+        app.logger.warning('Email test was not sent because the saved configuration cannot be decrypted.')
+        return jsonify(error=str(exc)), 409
     except ValueError as exc:
         return jsonify(error=str(exc)), 400
     if not base:
         return jsonify(error='Set the Public application URL in School Settings or PUBLIC_BASE_URL in the server environment before testing email.'), 400
-    cfg = smtp_config()
     school_name = cfg.get('SCHOOL_NAME') or 'Your School'
     sent, error = send_mail(
         recipient,

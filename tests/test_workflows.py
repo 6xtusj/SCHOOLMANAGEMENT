@@ -122,6 +122,38 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn(old_id, [row['id'] for row in second.get_json()])
         self.assertEqual(second.headers.get('X-Has-More'), 'false')
 
+    def test_email_change_flow_works_for_every_portal_role(self):
+        roles = ('admin', 'principal', 'bursar', 'school_nurse', 'teacher',
+                 'librarian', 'boarding_staff', 'student', 'parent')
+        for index, role in enumerate(roles):
+            self.client.post('/api/auth/logout')
+            old_email = f'{role}.{index}@school.test'
+            new_email = f'{role}.{index}.new@school.test'
+            self.add_account(old_email, role)
+            self.login(old_email, self.password)
+
+            with patch.object(app, 'send_mail', return_value=(True, None)) as send_mail:
+                requested = self.client.post('/api/account/email-change/request', json={
+                    'new_email': new_email,
+                    'password': self.password,
+                })
+            self.assertEqual(requested.status_code, 200, requested.get_json())
+            code = re.findall(r'(?<!\d)\d{6}(?!\d)', send_mail.call_args.args[2])[0]
+            verified = self.client.post('/api/account/email-change/verify', json={
+                'request_id': requested.get_json()['request_id'],
+                'code': code,
+            })
+            self.assertEqual(verified.status_code, 200, verified.get_json())
+            self.assertEqual(verified.get_json()['email'], new_email)
+            with app.db() as conn:
+                account = conn.execute(
+                    'SELECT email,role FROM auth_users WHERE lower(email)=?',
+                    (new_email,),
+                ).fetchone()
+            self.assertIsNotNone(account)
+            self.assertEqual(account['email'], new_email)
+            self.assertEqual(account['role'], role)
+
     def test_admin_can_save_bank_details_and_only_bursary_can_view_them(self):
         self.login()
         initial = self.client.get('/api/payroll/my-bank-details')
@@ -1282,6 +1314,18 @@ class WorkflowTests(unittest.TestCase):
                 'INSERT INTO email_delivery_logs(id,recipient,subject,status,error,actor_user_id,created_at) VALUES(?,?,?,?,?,?,?)',
                 (str(uuid.uuid4()), 'family@school.test', 'Previous message', 'sent', None, 'admin-user', app.now()),
             )
+        unreadable = self.client.get('/api/admin/email-settings')
+        self.assertEqual(unreadable.status_code, 409)
+        self.assertIn('Restore the original SECRET_KEY', unreadable.get_json()['error'])
+        self.assertIn('reset the saved settings', unreadable.get_json()['error'])
+        save = self.client.put('/api/admin/email-settings', json={
+            'provider': 'brevo',
+            'sender_email': 'office@school.test',
+            'brevo_api_key': 'replacement-key',
+        })
+        self.assertEqual(save.status_code, 409)
+        email_test = self.client.post('/api/admin/email-test', json={'email': 'office@school.test'})
+        self.assertEqual(email_test.status_code, 409)
         response = self.client.delete('/api/admin/email-settings')
         self.assertEqual(response.status_code, 200, response.get_json())
         self.assertEqual(self.client.get('/api/admin/email-settings').status_code, 200)
