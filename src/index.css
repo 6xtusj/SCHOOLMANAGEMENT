@@ -97,6 +97,11 @@
   body {
     @apply bg-background text-foreground font-body antialiased;
     font-feature-settings: "cv02", "cv03";
+    min-height: 100dvh;
+  }
+
+  #root {
+    min-height: 100dvh;
   }
 
   h1, h2, h3, h4 {
@@ -110,6 +115,33 @@
   textarea {
     font-size: 16px;
   }
+
+  .portal-main [class~="grid-cols-3"],
+  .portal-main [class~="grid-cols-4"],
+  .portal-main [class~="grid-cols-5"],
+  .portal-main [class~="grid-cols-6"],
+  .portal-main [class~="grid-cols-7"],
+  .portal-main [class~="grid-cols-8"],
+  .portal-main [class*=":grid-cols-3"],
+  .portal-main [class*=":grid-cols-4"],
+  .portal-main [class*=":grid-cols-5"],
+  .portal-main [class*=":grid-cols-6"],
+  .portal-main [class*=":grid-cols-7"],
+  .portal-main [class*=":grid-cols-8"] {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .portal-main > * {
+    min-width: 0;
+  }
+
+  .portal-main [role="tablist"] {
+    height: auto;
+    max-width: 100%;
+    flex-wrap: wrap;
+    justify-content: flex-start;
+    overflow: visible;
+  }
 }
 
 @layer utilities {
@@ -118,6 +150,20 @@
   }
   .mobile-table-scroll {
     -webkit-overflow-scrolling: touch;
+  }
+  .portal-main {
+    padding-bottom: max(2rem, env(safe-area-inset-bottom));
+  }
+  .portal-header {
+    min-height: calc(4rem + env(safe-area-inset-top));
+    padding-top: env(safe-area-inset-top);
+  }
+  .portal-sidebar {
+    padding-top: env(safe-area-inset-top);
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+  .portal-sheet > button {
+    top: calc(1rem + env(safe-area-inset-top));
   }
   .subtle-scroll::-webkit-scrollbar {
     width: 6px;

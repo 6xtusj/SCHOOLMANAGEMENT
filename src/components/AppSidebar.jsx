@@ -5,6 +5,7 @@ import {
   BarChart3, FileText, MessageSquare, Bell, Landmark, Coins, BookMarked, ClipboardList, ShieldCheck, BedDouble, HeartPulse
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
+import InstallAppButton from '@/components/InstallAppButton';
 
 const learnerGroups = (base, overviewLabel, overviewHint, includeSubjectSelection = false) => [
   { group: 'Overview', items: [{ to: base, label: overviewLabel, icon: LayoutDashboard, end: true }] },
@@ -181,7 +182,7 @@ export default function AppSidebar({ role, schoolName, schoolLogo, onNavigate, p
   const initials = (schoolName || 'School').slice(0, 2).toUpperCase();
 
   return (
-    <div className="flex h-full flex-col bg-sidebar text-sidebar-foreground">
+    <div className="portal-sidebar flex h-full flex-col bg-sidebar text-sidebar-foreground">
       <Link to="/" onClick={onNavigate} aria-label={`${schoolName || 'School'} homepage`} className="flex items-center gap-3 px-5 py-5 transition-opacity hover:opacity-80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary">
         {schoolLogo ? <img src={schoolLogo} alt={`${schoolName || 'School'} logo`} className="h-10 w-10 shrink-0 rounded-md bg-white object-contain p-1" /> : <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-primary text-sm font-semibold text-primary-foreground font-heading">{initials}</div>}
         <div className="min-w-0">
@@ -224,6 +225,9 @@ export default function AppSidebar({ role, schoolName, schoolLogo, onNavigate, p
           </div>
         ))}
       </nav>
+      <div className="border-t border-sidebar-border p-3">
+        <InstallAppButton />
+      </div>
     </div>
   );
 }

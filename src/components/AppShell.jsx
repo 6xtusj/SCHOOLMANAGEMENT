@@ -81,7 +81,7 @@ export default function AppShell({ role, children, boardingEnabled }) {
       </aside>
 
       <div className="lg:pl-64">
-        <header className="sticky top-0 z-20 flex h-16 items-center justify-between gap-2 border-b border-border bg-background/85 px-3 backdrop-blur-xl sm:gap-3 sm:px-6">
+        <header className="portal-header sticky top-0 z-20 flex min-h-16 items-center justify-between gap-2 border-b border-border bg-background/85 px-3 backdrop-blur-xl sm:gap-3 sm:px-6">
           <div className="flex min-w-0 items-center gap-2">
             <Sheet open={open} onOpenChange={setOpen}>
               <SheetTrigger asChild>
@@ -89,7 +89,7 @@ export default function AppShell({ role, children, boardingEnabled }) {
                   <Menu className="h-5 w-5" />
                 </Button>
               </SheetTrigger>
-              <SheetContent side="left" className="w-64 border-r border-sidebar-border bg-sidebar p-0">
+              <SheetContent side="left" className="portal-sheet w-[min(88vw,16rem)] border-r border-sidebar-border bg-sidebar p-0">
                 <AppSidebar role={portalRole} schoolName={school} schoolLogo={logo} privileges={activePrivileges} isPrimaryAdmin={!!user?.is_primary_admin} restrictedAdmin={!!user?.is_restricted_admin} boardingEnabled={showBoarding} onNavigate={() => setOpen(false)} />
               </SheetContent>
             </Sheet>
@@ -98,22 +98,22 @@ export default function AppShell({ role, children, boardingEnabled }) {
             </span>
           </div>
 
-          <div className="flex items-center gap-1">
-            {(user?.available_portal_roles || []).length > 1 && <Select value={user?.role || role} onValueChange={switchPortal}><SelectTrigger className="h-9 w-[118px] text-xs" aria-label="Switch portal"><SelectValue placeholder="Portal" /></SelectTrigger><SelectContent>{user.available_portal_roles.map((portal) => <SelectItem key={portal} value={portal} className="capitalize">{portal} portal</SelectItem>)}</SelectContent></Select>}
+          <div className="flex items-center gap-0 sm:gap-1">
+            {(user?.available_portal_roles || []).length > 1 && <Select value={user?.role || role} onValueChange={switchPortal}><SelectTrigger className="h-10 w-[88px] text-xs sm:h-9 sm:w-[118px]" aria-label="Switch portal"><SelectValue placeholder="Portal" /></SelectTrigger><SelectContent>{user.available_portal_roles.map((portal) => <SelectItem key={portal} value={portal} className="capitalize">{portal} portal</SelectItem>)}</SelectContent></Select>}
             <NotificationBell />
-            <Button asChild variant="ghost" size="sm" className="h-11 w-11 px-0 sm:h-8 sm:w-auto sm:px-3">
+            <Button asChild variant="ghost" size="sm" className="hidden h-8 w-auto px-3 sm:inline-flex">
               <Link to="/workspace" aria-label="Dashboard"><LayoutDashboard className="h-4 w-4 sm:mr-2" /><span className="hidden sm:inline">Dashboard</span></Link>
             </Button>
-            <Button variant="ghost" size="icon" className="h-11 w-11 sm:h-9 sm:w-9" onClick={toggleTheme} aria-label="Toggle theme">
+            <Button variant="ghost" size="icon" className="h-10 w-10 sm:h-9 sm:w-9" onClick={toggleTheme} aria-label="Toggle theme">
               {theme === 'dark' ? <Sun className="h-[18px] w-[18px]" /> : <Moon className="h-[18px] w-[18px]" />}
             </Button>
-            <Button variant="ghost" size="icon" className="h-11 w-11 sm:h-9 sm:w-9" aria-label="Sign out" onClick={() => base44.auth.logout('/login')}>
+            <Button variant="ghost" size="icon" className="h-10 w-10 sm:h-9 sm:w-9" aria-label="Sign out" onClick={() => base44.auth.logout('/login')}>
               <LogOut className="h-[18px] w-[18px]" />
             </Button>
           </div>
         </header>
 
-        <main className="mx-auto w-full min-w-0 max-w-7xl px-3 py-5 sm:px-6 sm:py-6 lg:py-8">{children}</main>
+        <main className="portal-main mx-auto w-full min-w-0 max-w-7xl px-3 py-5 sm:px-6 sm:py-6 lg:py-8">{children}</main>
       </div>
     </div>
   );
