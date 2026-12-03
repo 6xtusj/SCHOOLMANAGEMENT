@@ -10,7 +10,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/u
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { useToast } from '@/components/ui/use-toast';
 import { DAYS, items, sortArms, subjectAvailableForArm } from '@/lib/school';
-import { Plus, CalendarDays, Loader2, Printer } from 'lucide-react';
+import { Plus, CalendarDays, Loader2, Printer, Pencil } from 'lucide-react';
 
 const blank = { day: 'Monday', start_time: '08:00', end_time: '08:40', subjectId: '', teacherEmail: '', room: '' };
 const defaultTimetableSettings = {
@@ -40,6 +40,7 @@ export default function AdminTimetable() {
   const [staff, setStaff] = useState([]);
   const [open, setOpen] = useState(false);
   const [form, setForm] = useState(blank);
+  const [editingId, setEditingId] = useState('');
   const [saving, setSaving] = useState(false);
   const [settings, setSettings] = useState(defaultTimetableSettings);
   const [settingsId, setSettingsId] = useState('');
@@ -89,7 +90,7 @@ export default function AdminTimetable() {
     return staff.filter((s) => ids.has(s.email));
   }, [assignments, armId, form.subjectId, staff]);
 
-  const add = async () => {
+  const saveLesson = async () => {
     if (!arm) return;
     const subject = eligibleSubjects.find((s) => s.id === form.subjectId);
     if (!subject) {
@@ -102,14 +103,14 @@ export default function AdminTimetable() {
     }
     const overlaps = (a1, a2, b1, b2) => a1 < b2 && b1 < a2;
 
-    const clashArm = armEntries.find((e) => e.day === form.day && overlaps(form.start_time, form.end_time, e.start_time, e.end_time));
+    const clashArm = armEntries.find((e) => e.id !== editingId && e.day === form.day && overlaps(form.start_time, form.end_time, e.start_time, e.end_time));
     if (clashArm) {
       toast({ title: 'This class arm already has a lesson then', description: `${clashArm.subject_name} ${clashArm.start_time}–${clashArm.end_time}`, variant: 'destructive' });
       return;
     }
     if (form.teacherEmail) {
       const clashTeacher = entries.find(
-          (e) => String(e.teacher_email || '').toLowerCase() === form.teacherEmail.toLowerCase() && e.day === form.day && overlaps(form.start_time, form.end_time, e.start_time, e.end_time)
+          (e) => e.id !== editingId && String(e.teacher_email || '').toLowerCase() === form.teacherEmail.toLowerCase() && e.day === form.day && overlaps(form.start_time, form.end_time, e.start_time, e.end_time)
       );
       if (clashTeacher) {
         toast({ title: 'That teacher is already teaching then', description: `${clashTeacher.subject_name} · ${clashTeacher.class_arm_name}`, variant: 'destructive' });
@@ -118,7 +119,7 @@ export default function AdminTimetable() {
     }
     if (form.room.trim()) {
       const clashRoom = entries.find(
-        (e) => String(e.room || '').trim().toLowerCase() === form.room.trim().toLowerCase() && e.day === form.day && overlaps(form.start_time, form.end_time, e.start_time, e.end_time)
+        (e) => e.id !== editingId && String(e.room || '').trim().toLowerCase() === form.room.trim().toLowerCase() && e.day === form.day && overlaps(form.start_time, form.end_time, e.start_time, e.end_time)
       );
       if (clashRoom) {
         toast({ title: 'That room is already booked then', description: `${clashRoom.subject_name} · ${clashRoom.class_arm_name}`, variant: 'destructive' });
@@ -129,7 +130,7 @@ export default function AdminTimetable() {
     const teacher = staff.find((s) => s.email === form.teacherEmail);
     setSaving(true);
     try {
-      await base44.entities.TimetableEntry.create({
+      const lesson = {
         class_arm_id: arm.id,
         class_arm_name: arm.display_name,
         subject_id: subject.id,
@@ -140,13 +141,17 @@ export default function AdminTimetable() {
         start_time: form.start_time,
         end_time: form.end_time,
         room: form.room,
-      });
+      };
+      const saved = editingId
+        ? await base44.entities.TimetableEntry.update(editingId, lesson)
+        : await base44.entities.TimetableEntry.create(lesson);
+      setEntries((current) => [...current.filter((entry) => entry.id !== saved.id), { ...lesson, ...saved }]);
       setOpen(false);
       setForm(blank);
-      toast({ title: 'Lesson added', description: 'Linked teachers and families were notified.' });
-      await loadEntries();
+      setEditingId('');
+      toast({ title: editingId ? 'Lesson updated' : 'Lesson added', description: 'Linked teachers and families were notified.' });
     } catch (error) {
-      toast({ title: 'Could not add lesson', description: error.message, variant: 'destructive' });
+      toast({ title: 'Could not save lesson', description: error.message, variant: 'destructive' });
     } finally {
       setSaving(false);
     }
@@ -155,8 +160,8 @@ export default function AdminTimetable() {
   const remove = async (entry) => {
     try {
       await base44.entities.TimetableEntry.delete(entry.id);
+      setEntries((current) => current.filter((item) => item.id !== entry.id));
       toast({ title: 'Lesson removed', description: 'Linked teachers and families were notified.' });
-      await loadEntries();
     } catch (error) {
       toast({ title: 'Could not remove lesson', description: error.message, variant: 'destructive' });
     }
@@ -180,7 +185,21 @@ export default function AdminTimetable() {
   const openAddDialog = () => {
     const start_time = settings.school_opening_time || blank.start_time;
     const lessonDuration = Number(settings.lesson_duration_minutes) || 40;
+    setEditingId('');
     setForm({ ...blank, start_time, end_time: addMinutesToClock(start_time, lessonDuration) });
+    setOpen(true);
+  };
+
+  const openEditDialog = (entry) => {
+    setEditingId(entry.id);
+    setForm({
+      day: entry.day || blank.day,
+      start_time: entry.start_time || blank.start_time,
+      end_time: entry.end_time || blank.end_time,
+      subjectId: entry.subject_id || '',
+      teacherEmail: entry.teacher_email || '',
+      room: entry.room || '',
+    });
     setOpen(true);
   };
 
@@ -248,9 +267,10 @@ export default function AdminTimetable() {
                       <p className="mt-1 text-sm font-medium leading-tight">{e.subject_name}</p>
                       <p className="text-[11px] text-muted-foreground">{e.teacher_name || 'No teacher'}</p>
                       {e.room && <p className="text-[11px] text-muted-foreground">{e.room}</p>}
-                      <button onClick={() => remove(e)} className="timetable-no-print mt-1 text-[10px] text-destructive opacity-0 transition-opacity group-hover:opacity-100">
-                        Remove
-                      </button>
+                      <div className="timetable-no-print mt-2 flex gap-3 text-[11px]">
+                        <button onClick={() => openEditDialog(e)} className="inline-flex items-center gap-1 text-primary"><Pencil className="h-3 w-3" /> Edit</button>
+                        <button onClick={() => remove(e)} className="text-destructive">Remove</button>
+                      </div>
                     </div>
                   ))}
                   {!armEntries.some((e) => e.day === day) && <p className="text-[11px] text-muted-foreground">No lessons</p>}
@@ -265,7 +285,7 @@ export default function AdminTimetable() {
 
       <Dialog open={open} onOpenChange={setOpen}>
         <DialogContent className="sm:max-w-lg">
-          <DialogHeader><DialogTitle>Add lesson · {arm?.display_name}</DialogTitle></DialogHeader>
+          <DialogHeader><DialogTitle>{editingId ? 'Edit lesson' : 'Add lesson'} · {arm?.display_name}</DialogTitle></DialogHeader>
           <div className="grid gap-3 sm:grid-cols-2">
             <div className="space-y-1.5">
               <Label className="text-xs text-muted-foreground">Day</Label>
@@ -312,7 +332,7 @@ export default function AdminTimetable() {
           </div>
           <div className="flex justify-end gap-2 pt-2">
             <Button variant="outline" onClick={() => setOpen(false)}>Cancel</Button>
-            <Button onClick={add} disabled={saving}>{saving && <Loader2 className="mr-2 h-4 w-4 animate-spin" />} Add lesson</Button>
+            <Button onClick={saveLesson} disabled={saving}>{saving && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}{editingId ? 'Save changes' : 'Add lesson'}</Button>
           </div>
         </DialogContent>
       </Dialog>

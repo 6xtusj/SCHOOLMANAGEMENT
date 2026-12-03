@@ -200,6 +200,20 @@ class WorkflowTests(unittest.TestCase):
         self.login('attendance.staff@school.test', self.password)
         self.assertEqual(self.client.get('/api/workflows/staff-attendance').status_code, 403)
 
+    def test_staff_attendance_saves_and_lists_records_for_a_date(self):
+        self.login()
+        saved = self.client.post('/api/workflows/staff-attendance', json={
+            'staff_id': 'staff-1',
+            'staff_name': 'Staff Member',
+            'attendance_date': '2026-12-03',
+            'status': 'Present',
+        })
+        self.assertEqual(saved.status_code, 201, saved.get_json())
+        listed = self.client.get('/api/workflows/staff-attendance?date=2026-12-03')
+        self.assertEqual(listed.status_code, 200, listed.get_json())
+        self.assertEqual(len(listed.get_json()), 1)
+        self.assertEqual(listed.get_json()[0]['staff_id'], 'staff-1')
+
     def test_emergency_handover_transfers_primary_owner_without_demoting_other_admins(self):
         principal_id = None
         with app.db() as conn:
@@ -1106,6 +1120,41 @@ class WorkflowTests(unittest.TestCase):
             'break_start_time': '09:20', 'break_end_time': '09:50',
         })
         self.assertEqual(invalid_change.status_code, 400, invalid_change.get_json())
+
+    def test_linked_parent_can_read_timetable_when_school_fees_are_unpaid(self):
+        parent_email = 'unpaid-parent@school.test'
+        self.add_account(parent_email, 'parent')
+        with app.db() as conn:
+            self.add_record(conn, 'Student', {
+                'full_name': 'Learner with a timetable',
+                'guardian_email': parent_email,
+                'class_arm_id': 'class-a',
+                'class_arm_name': 'Class A',
+                'level': 'JSS1',
+            })
+            self.add_record(conn, 'SchoolSettings', {'session': '2026/2027', 'term': 'First Term'})
+            self.add_record(conn, 'FeeItem', {
+                'name': 'School fees',
+                'amount': 100,
+                'category': 'school_fee',
+                'session': '2026/2027',
+                'term': 'First Term',
+                'level': 'JSS1',
+            })
+            lesson_id = self.add_record(conn, 'TimetableEntry', {
+                'class_arm_id': 'class-a',
+                'class_arm_name': 'Class A',
+                'subject_id': 'math',
+                'subject_name': 'Mathematics',
+                'day': 'Monday',
+                'start_time': '09:00',
+                'end_time': '09:40',
+            })
+
+        self.login(parent_email, self.password)
+        lessons = self.client.get('/api/entities/TimetableEntry')
+        self.assertEqual(lessons.status_code, 200, lessons.get_json())
+        self.assertEqual([lesson['id'] for lesson in lessons.get_json()], [lesson_id])
 
     def test_class_arm_reassignment_records_transfer_history_for_student(self):
         student_email = 'transferred-student@school.test'

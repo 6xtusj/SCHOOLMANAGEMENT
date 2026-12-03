@@ -11,13 +11,22 @@ import { Check, Loader2 } from 'lucide-react';
 const STATUSES = ['Present', 'Absent', 'Late', 'Excused'];
 
 async function staffAttendance(date, body) {
+  let csrfToken = document.cookie.split('; ').find((cookie) => cookie.startsWith('school_csrf_token='))?.slice('school_csrf_token='.length) || '';
+  if (body && !csrfToken) {
+    const tokenResponse = await fetch('/api/security/csrf', { credentials: 'same-origin' });
+    const tokenData = await tokenResponse.json().catch(() => ({}));
+    if (!tokenResponse.ok || !tokenData.csrf_token) {
+      throw new Error(`Could not establish a secure session (HTTP ${tokenResponse.status}). Refresh the page and try again.`);
+    }
+    csrfToken = tokenData.csrf_token;
+  }
   const response = await fetch(`/api/workflows/staff-attendance${date ? `?date=${encodeURIComponent(date)}` : ''}`, {
     method: body ? 'POST' : 'GET', credentials: 'same-origin',
-    headers: body ? { 'Content-Type': 'application/json' } : undefined,
+    headers: body ? { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken } : undefined,
     body: body ? JSON.stringify(body) : undefined,
   });
   const data = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(data.error || 'Staff attendance request failed.');
+  if (!response.ok) throw new Error(data.error || `Staff attendance request failed (HTTP ${response.status}).`);
   return data;
 }
 

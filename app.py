@@ -2747,7 +2747,7 @@ def can_read(user, entity, row):
         if role in ('student','parent'):
             class_key=str(row.get('class_arm_id') or row.get('class_arm_name') or '')
             matching=[student for student in linked_students(user) if class_key in {str(student.get(field) or '') for field in ('class_arm_id','class_arm','class_arm_name','current_class_arm','class_key')}]
-            return any(learner_fee_access(user,student.get('_record_id')) for student in matching)
+            return bool(matching)
         return False
     if entity=='StaffPayment':
         if role in ('admin','principal','bursar'): return True
@@ -5563,7 +5563,7 @@ def workflow_timetable_list():
         if user['role']=='teacher' and d['teacher_id']!=user['id'] and not teacher_assignment_allows(user,{'class_arm_id':d['class_key'],'subject_id':d['subject_id']},write=False): continue
         if user['role'] in ('student','parent'):
             matching=[student for student in linked_students(user) if d['class_key'] in {str(student.get(field) or '') for field in ('class_arm_id','class_arm','class_arm_name','current_class_arm','class_key')}]
-            if not any(learner_fee_access(user,student.get('_record_id')) for student in matching): continue
+            if not matching: continue
         if user['role'] not in ('admin','principal','teacher','student','parent') and not any(has_staff_privilege(user,key) for key in ('manage_timetable','manage_exam_timetable')): continue
         out.append(d)
     return jsonify(out)

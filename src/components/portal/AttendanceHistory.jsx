@@ -1,4 +1,6 @@
+import { useEffect, useMemo, useState } from 'react';
 import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
 import EmptyState from '@/components/EmptyState';
 import { CalendarCheck } from 'lucide-react';
 
@@ -8,7 +10,21 @@ const tone = {
   absent: 'border-destructive/40 text-destructive',
 };
 
+const PAGE_SIZE = 10;
+
 export default function AttendanceHistory({ records }) {
+  const [page, setPage] = useState(0);
+  const sortedRecords = useMemo(
+    () => [...records].sort((a, b) => (b.date || '').localeCompare(a.date || '')),
+    [records]
+  );
+  const pageCount = Math.ceil(sortedRecords.length / PAGE_SIZE);
+  const visibleRecords = sortedRecords.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE);
+
+  useEffect(() => {
+    if (page >= pageCount) setPage(Math.max(pageCount - 1, 0));
+  }, [page, pageCount]);
+
   const present = records.filter((r) => r.status === 'present').length;
   const late = records.filter((r) => r.status === 'late').length;
   const absent = records.filter((r) => r.status === 'absent').length;
@@ -28,7 +44,7 @@ export default function AttendanceHistory({ records }) {
       <div className="surface overflow-hidden">
         <table className="w-full text-sm">
           <tbody>
-            {[...records].sort((a, b) => (b.date || '').localeCompare(a.date || '')).map((r) => (
+            {visibleRecords.map((r) => (
               <tr key={r.id} className="border-b border-border/60 last:border-0">
                 <td className="px-4 py-2">{r.date}</td>
                 <td className="px-4 py-2 text-right">
@@ -39,6 +55,15 @@ export default function AttendanceHistory({ records }) {
           </tbody>
         </table>
       </div>
+      {pageCount > 1 && (
+        <div className="flex items-center justify-between gap-3 text-sm">
+          <p className="text-muted-foreground">Showing {page * PAGE_SIZE + 1}–{Math.min((page + 1) * PAGE_SIZE, records.length)} of {records.length} records</p>
+          <div className="flex gap-2">
+            <Button variant="outline" size="sm" onClick={() => setPage((current) => current - 1)} disabled={page === 0}>Previous</Button>
+            <Button variant="outline" size="sm" onClick={() => setPage((current) => current + 1)} disabled={page >= pageCount - 1}>Next</Button>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
