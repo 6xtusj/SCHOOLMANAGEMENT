@@ -55,3 +55,43 @@ self.addEventListener('fetch', (event) => {
     );
   }
 });
+
+self.addEventListener('push', (event) => {
+  event.waitUntil((async () => {
+    let payload = {};
+    try {
+      payload = event.data ? event.data.json() : {};
+    } catch {
+      payload = {};
+    }
+    await self.registration.showNotification(payload.title || 'School portal update', {
+      body: payload.body || 'You have a new update. Open the school portal to view it.',
+      icon: '/icons/icon-192.png',
+      badge: '/icons/icon-192.png',
+      tag: payload.tag || 'school-portal-update',
+      data: { url: payload.url || '/account/notifications' },
+    });
+  })());
+});
+
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close();
+  event.waitUntil((async () => {
+    const path = event.notification.data?.url;
+    const target = new URL(
+      typeof path === 'string' && path.startsWith('/') && !path.startsWith('//') && !path.includes('\\')
+        ? path
+        : '/account/notifications',
+      self.location.origin,
+    );
+    if (target.origin !== self.location.origin) return;
+    const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+    const existing = windows.find((client) => new URL(client.url).origin === self.location.origin);
+    if (existing) {
+      await existing.navigate(target.href);
+      await existing.focus();
+    } else {
+      await self.clients.openWindow(target.href);
+    }
+  })());
+});

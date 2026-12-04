@@ -7,6 +7,7 @@ import unittest
 import uuid
 from pathlib import Path
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 from PIL import Image
 from flask.testing import FlaskClient
 from unittest.mock import patch
@@ -926,6 +927,168 @@ class WorkflowTests(unittest.TestCase):
             send_mail.assert_not_called()
             self.assertTrue(app.notify_user(user_id, 'notices', 'Test', 'Test message'))
             send_mail.assert_called_once_with('parent@school.test', 'Test', 'Test message')
+
+    def test_push_preferences_are_opt_in_and_control_push_dispatch(self):
+        user_id = self.add_account('push-parent@school.test', 'parent')
+        self.login('push-parent@school.test', self.password)
+        defaults = self.client.get('/api/notifications/preferences').get_json()
+        self.assertTrue(all(value is False for value in defaults['push_categories'].values()))
+
+        push_categories = defaults['push_categories']
+        push_categories['finance'] = True
+        response = self.client.put('/api/notifications/preferences', json={
+            'email_enabled': True,
+            'categories': defaults['categories'],
+            'push_categories': push_categories,
+        })
+        self.assertEqual(response.status_code, 200, response.get_json())
+
+        with patch.object(app, 'send_push_notification') as send_push:
+            with patch.object(app, 'send_mail', return_value=(True, None)):
+                app.notify_user(user_id, 'finance', 'Fee update', 'Sensitive details')
+                app.notify_user(user_id, 'notices', 'School notice', 'New notice')
+        send_push.assert_called_once()
+        self.assertEqual(send_push.call_args.args[:3], (user_id, 'finance', 'Fee update'))
+
+    def test_push_subscription_is_owned_by_the_signed_in_user(self):
+        self.add_account('push-device@school.test', 'parent')
+        self.login('push-device@school.test', self.password)
+        endpoint = 'https://fcm.googleapis.com/fcm/send/device-token'
+        subscription = {
+            'endpoint': endpoint,
+            'keys': {'p256dh': 'A' * 87, 'auth': 'B' * 22},
+        }
+        with patch.dict(os.environ, {
+            'VAPID_PUBLIC_KEY': 'C' * 87,
+            'VAPID_PRIVATE_KEY': 'test-private-key',
+            'VAPID_SUBJECT': 'mailto:admin@school.test',
+        }):
+            malformed = self.client.post('/api/push/subscriptions', json={'subscription': {
+                'endpoint': endpoint,
+                'keys': {'p256dh': 'A' * 86, 'auth': 'B' * 22},
+            }})
+            self.assertEqual(malformed.status_code, 400)
+            saved = self.client.post('/api/push/subscriptions', json={'subscription': subscription})
+            self.assertEqual(saved.status_code, 200, saved.get_json())
+            status = self.client.post('/api/push/subscriptions/status', json={'endpoint': endpoint})
+            self.assertTrue(status.get_json()['subscribed'])
+            removed = self.client.delete('/api/push/subscriptions', json={'endpoint': endpoint})
+            self.assertTrue(removed.get_json()['removed'])
+            self.assertFalse(self.client.post('/api/push/subscriptions/status', json={'endpoint': endpoint}).get_json()['subscribed'])
+
+    def test_push_subscriptions_reject_untrusted_endpoint_hosts(self):
+        self.login()
+        with patch.dict(os.environ, {
+            'VAPID_PUBLIC_KEY': 'C' * 87,
+            'VAPID_PRIVATE_KEY': 'test-private-key',
+            'VAPID_SUBJECT': 'mailto:admin@school.test',
+        }):
+            response = self.client.post('/api/push/subscriptions', json={'subscription': {
+                'endpoint': 'https://127.0.0.1/admin',
+                'keys': {'p256dh': 'A' * 87, 'auth': 'B' * 22},
+            }})
+        self.assertEqual(response.status_code, 400)
+
+    def test_passkey_options_require_user_verification_and_challenges_are_one_time(self):
+        user_id = self.add_account('passkey@school.test', 'parent')
+        self.login('passkey@school.test', self.password)
+        response = self.client.post('/api/auth/passkeys/registration/options', json={})
+        self.assertEqual(response.status_code, 200, response.get_json())
+        payload = response.get_json()
+        self.assertEqual(payload['options']['authenticatorSelection']['userVerification'], 'required')
+        self.assertEqual(payload['options']['authenticatorSelection']['residentKey'], 'required')
+        challenge = app.consume_passkey_challenge(payload['challenge_id'], 'registration', user_id)
+        self.assertIsNotNone(challenge)
+        self.assertIsNone(app.consume_passkey_challenge(payload['challenge_id'], 'registration', user_id))
+
+    def test_passkey_authentication_challenges_expire_after_first_use(self):
+        response = self.client.post('/api/auth/passkeys/authentication/options', json={})
+        self.assertEqual(response.status_code, 200, response.get_json())
+        payload = response.get_json()
+        self.assertEqual(payload['options']['userVerification'], 'required')
+        self.assertIsNotNone(app.consume_passkey_challenge(payload['challenge_id'], 'authentication'))
+        self.assertIsNone(app.consume_passkey_challenge(payload['challenge_id'], 'authentication'))
+
+    def test_registered_passkey_signs_in_without_password(self):
+        user_id = self.add_account('passkey-login@school.test', 'parent')
+        self.login('passkey-login@school.test', self.password)
+        registration = self.client.post('/api/auth/passkeys/registration/options', json={}).get_json()
+        credential_id = app._b64url_encode(b'test-passkey-id')
+        fake_credential = {
+            'id': credential_id,
+            'rawId': credential_id,
+            'type': 'public-key',
+            'response': {'clientDataJSON': 'AA', 'attestationObject': 'AA', 'transports': ['internal']},
+            'clientExtensionResults': {},
+        }
+        with patch.object(app, 'verify_registration_response', return_value=SimpleNamespace(
+            credential_id=b'test-passkey-id',
+            credential_public_key=b'test-public-key',
+            sign_count=0,
+        )):
+            saved = self.client.post('/api/auth/passkeys/registration/verify', json={
+                'challenge_id': registration['challenge_id'],
+                'credential': fake_credential,
+            })
+        self.assertEqual(saved.status_code, 200, saved.get_json())
+
+        self.client.post('/api/auth/logout', json={})
+        authentication = self.client.post('/api/auth/passkeys/authentication/options', json={}).get_json()
+        fake_credential['response'] = {
+            'clientDataJSON': 'AA',
+            'authenticatorData': 'AA',
+            'signature': 'AA',
+            'userHandle': app._b64url_encode(user_id.encode()),
+        }
+        with patch.object(app, 'verify_authentication_response', return_value=SimpleNamespace(new_sign_count=1)):
+            signed_in = self.client.post('/api/auth/passkeys/authentication/verify', json={
+                'challenge_id': authentication['challenge_id'],
+                'credential': fake_credential,
+            })
+        self.assertEqual(signed_in.status_code, 200, signed_in.get_json())
+        self.assertEqual(signed_in.get_json()['user']['email'], 'passkey-login@school.test')
+
+    def test_passkey_sign_in_keeps_privileged_email_verification(self):
+        self.login('principal@school.test', self.password)
+        registration = self.client.post('/api/auth/passkeys/registration/options', json={}).get_json()
+        credential_id = app._b64url_encode(b'principal-passkey')
+        fake_credential = {
+            'id': credential_id,
+            'rawId': credential_id,
+            'type': 'public-key',
+            'response': {'clientDataJSON': 'AA', 'attestationObject': 'AA'},
+            'clientExtensionResults': {},
+        }
+        with patch.object(app, 'verify_registration_response', return_value=SimpleNamespace(
+            credential_id=b'principal-passkey',
+            credential_public_key=b'principal-public-key',
+            sign_count=0,
+        )):
+            self.assertEqual(self.client.post('/api/auth/passkeys/registration/verify', json={
+                'challenge_id': registration['challenge_id'],
+                'credential': fake_credential,
+            }).status_code, 200)
+
+        self.client.post('/api/auth/logout', json={})
+        authentication = self.client.post('/api/auth/passkeys/authentication/options', json={}).get_json()
+        fake_credential['response'] = {
+            'clientDataJSON': 'AA',
+            'authenticatorData': 'AA',
+            'signature': 'AA',
+        }
+        with patch.object(app, 'verify_authentication_response', return_value=SimpleNamespace(new_sign_count=1)):
+            with patch.object(app, 'send_mail', return_value=(True, None)) as send_mail:
+                challenge = self.client.post('/api/auth/passkeys/authentication/verify', json={
+                    'challenge_id': authentication['challenge_id'],
+                    'credential': fake_credential,
+                })
+                self.assertTrue(challenge.get_json()['mfa_required'])
+                code = re.findall(r'(?<!\d)\d{6}(?!\d)', send_mail.call_args.args[2])[0]
+                verified = self.client.post('/api/auth/mfa/verify', json={
+                    'challenge_id': challenge.get_json()['challenge_id'],
+                    'code': code,
+                })
+        self.assertEqual(verified.status_code, 200, verified.get_json())
 
     def test_approval_request_notifies_principal_with_configured_email(self):
         self.add_account('bursar@school.test', 'bursar')

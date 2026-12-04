@@ -16,7 +16,22 @@ from cryptography.fernet import Fernet, InvalidToken
 from urllib.parse import quote, urlencode, urlsplit
 from flask import Flask, jsonify, request, session, send_file, send_from_directory, abort, has_request_context, g
 from PIL import Image, UnidentifiedImageError
+from pywebpush import WebPushException, webpush
 from storage import FileStorage, StorageError
+from webauthn import (
+    generate_authentication_options,
+    generate_registration_options,
+    verify_authentication_response,
+    verify_registration_response,
+)
+from webauthn.helpers import options_to_json
+from webauthn.helpers.exceptions import WebAuthnException
+from webauthn.helpers.structs import (
+    AuthenticatorSelectionCriteria,
+    PublicKeyCredentialDescriptor,
+    ResidentKeyRequirement,
+    UserVerificationRequirement,
+)
 
 ROOT = Path(__file__).resolve().parent
 try:
@@ -686,6 +701,80 @@ def log_email_delivery(to_email, subject, status, error=None):
 
 NOTIFICATION_CATEGORIES = ('finance', 'academics', 'attendance', 'notices', 'requests', 'library', 'admissions', 'approvals', 'operations')
 DEFAULT_NOTIFICATION_PREFERENCES = {category: True for category in NOTIFICATION_CATEGORIES}
+DEFAULT_PUSH_PREFERENCES = {category: False for category in NOTIFICATION_CATEGORIES}
+
+
+def web_push_configuration():
+    public_key = os.environ.get('VAPID_PUBLIC_KEY', '').strip()
+    private_key = os.environ.get('VAPID_PRIVATE_KEY', '').strip()
+    subject = os.environ.get('VAPID_SUBJECT', '').strip()
+    return {
+        'configured': bool(public_key and private_key and subject),
+        'public_key': public_key if public_key and private_key and subject else '',
+        'private_key': private_key,
+        'subject': subject,
+    }
+
+
+def valid_push_endpoint(value):
+    if not isinstance(value, str) or len(value) > 2048:
+        return False
+    try:
+        parsed = urlsplit(value)
+        hostname = (parsed.hostname or '').lower().rstrip('.')
+        allowed_hosts = (
+            hostname == 'fcm.googleapis.com',
+            hostname == 'web.push.apple.com' or hostname.endswith('.push.apple.com'),
+            hostname.endswith('.push.services.mozilla.com'),
+            hostname.endswith('.notify.windows.com'),
+        )
+        return (
+            parsed.scheme == 'https'
+            and parsed.username is None
+            and parsed.password is None
+            and parsed.port in (None, 443)
+            and not parsed.fragment
+            and any(allowed_hosts)
+        )
+    except ValueError:
+        return False
+
+
+def send_push_notification(user_id, category, subject, action_url):
+    config = web_push_configuration()
+    if not config['configured']:
+        return
+    with db() as c:
+        subscriptions = c.execute(
+            'SELECT id,endpoint,subscription_json FROM push_subscriptions WHERE user_id=?',
+            (user_id,),
+        ).fetchall()
+    if not subscriptions:
+        return
+    destination = action_url if isinstance(action_url, str) and action_url.startswith('/') and not action_url.startswith('//') else '/account/notifications'
+    payload = json.dumps({
+        'title': 'School portal update',
+        'body': 'You have a new update. Open the school portal to view it.',
+        'url': destination,
+        'category': category,
+        'tag': f'school-{category}-{uuid.uuid4()}',
+    })
+    for subscription in subscriptions:
+        try:
+            webpush(
+                subscription_info=json.loads(subscription['subscription_json']),
+                data=payload,
+                vapid_private_key=config['private_key'],
+                vapid_claims={'sub': config['subject']},
+                timeout=5,
+            )
+        except WebPushException as error:
+            status = error.response.status_code if error.response is not None else None
+            if status in (404, 410):
+                with db() as c:
+                    c.execute('DELETE FROM push_subscriptions WHERE id=? AND user_id=?', (subscription['id'], user_id))
+            else:
+                app.logger.warning('Web push delivery failed for user %s (status %s)', user_id, status or 'unavailable')
 
 
 def notification_destination(user_id, category, subject, body):
@@ -733,11 +822,24 @@ def notify_user(user_id, category, subject, body, action_label=None, action_url=
         user = c.execute("SELECT id,email FROM auth_users WHERE id=? AND account_status='active'", (user_id,)).fetchone()
         if not user:
             return False
-        row = c.execute('SELECT email_enabled,preferences_json FROM notification_preferences WHERE user_id=?', (user_id,)).fetchone()
+        row = c.execute('SELECT email_enabled,preferences_json,push_categories_json FROM notification_preferences WHERE user_id=?', (user_id,)).fetchone()
         # In-app alerts are always stored. Turning off email must never hide an
         # approval task inside the application.
         c.execute('INSERT INTO in_app_notifications(id,user_id,category,subject,body,action_label,created_at,action_url) VALUES(?,?,?,?,?,?,?,?)',
                   (str(uuid.uuid4()), user_id, category, str(subject or 'School notification')[:250], str(body or '')[:4000], action_label, now(), action_url))
+    push_preferences = dict(DEFAULT_PUSH_PREFERENCES)
+    if row:
+        try:
+            saved_push_preferences = json.loads(row['push_categories_json'] or '{}')
+            if isinstance(saved_push_preferences, dict):
+                push_preferences.update({
+                    key: value for key, value in saved_push_preferences.items()
+                    if key in NOTIFICATION_CATEGORIES and isinstance(value, bool)
+                })
+        except (TypeError, ValueError):
+            app.logger.warning('Invalid saved push preferences for user %s', user_id)
+    if push_preferences.get(category, False):
+        send_push_notification(user_id, category, subject, action_url)
     preferences = dict(DEFAULT_NOTIFICATION_PREFERENCES)
     if row:
         try:
@@ -964,11 +1066,19 @@ def migrate_schema(c):
     c.execute("CREATE TABLE IF NOT EXISTS library_loans (id TEXT PRIMARY KEY, book_id TEXT NOT NULL REFERENCES library_books(id), borrower_id TEXT NOT NULL, borrower_name TEXT NOT NULL, borrowed_at TEXT NOT NULL, due_at TEXT NOT NULL, returned_at TEXT, status TEXT NOT NULL DEFAULT 'borrowed' CHECK(status IN ('borrowed','returned','lost','damaged')), processed_by TEXT NOT NULL, created_at TEXT NOT NULL)")
     c.execute("CREATE TABLE IF NOT EXISTS recovery_links (token_hash TEXT PRIMARY KEY, target_user_id TEXT NOT NULL, target_email TEXT NOT NULL, generated_by TEXT NOT NULL, created_at TEXT NOT NULL, expires_at TEXT NOT NULL, used_at TEXT, revoked_at TEXT)")
     c.execute("CREATE TABLE IF NOT EXISTS email_change_requests (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, new_email TEXT NOT NULL, code_hash TEXT NOT NULL, expires_at TEXT NOT NULL, created_at TEXT NOT NULL, verified_at TEXT)")
-    c.execute("CREATE TABLE IF NOT EXISTS notification_preferences (user_id TEXT PRIMARY KEY REFERENCES auth_users(id) ON DELETE CASCADE, email_enabled INTEGER NOT NULL DEFAULT 1, preferences_json TEXT NOT NULL DEFAULT '{}', updated_at TEXT NOT NULL)")
+    c.execute("CREATE TABLE IF NOT EXISTS notification_preferences (user_id TEXT PRIMARY KEY REFERENCES auth_users(id) ON DELETE CASCADE, email_enabled INTEGER NOT NULL DEFAULT 1, preferences_json TEXT NOT NULL DEFAULT '{}', push_categories_json TEXT NOT NULL DEFAULT '{}', updated_at TEXT NOT NULL)")
+    notification_preference_columns={row['name'] for row in c.execute('PRAGMA table_info(notification_preferences)').fetchall()}
+    if 'push_categories_json' not in notification_preference_columns:
+        c.execute("ALTER TABLE notification_preferences ADD COLUMN push_categories_json TEXT NOT NULL DEFAULT '{}'")
     c.execute("CREATE TABLE IF NOT EXISTS in_app_notifications (id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES auth_users(id) ON DELETE CASCADE, category TEXT NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL, action_label TEXT, created_at TEXT NOT NULL, read_at TEXT)")
     notification_columns={row['name'] for row in c.execute('PRAGMA table_info(in_app_notifications)').fetchall()}
     if 'action_url' not in notification_columns: c.execute('ALTER TABLE in_app_notifications ADD COLUMN action_url TEXT')
     c.execute('CREATE INDEX IF NOT EXISTS idx_in_app_notifications_user_created ON in_app_notifications(user_id,created_at DESC)')
+    c.execute("CREATE TABLE IF NOT EXISTS auth_passkeys (credential_id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES auth_users(id) ON DELETE CASCADE, credential_public_key TEXT NOT NULL, sign_count BIGINT NOT NULL DEFAULT 0, transports_json TEXT NOT NULL DEFAULT '[]', created_at TEXT NOT NULL, last_used_at TEXT)")
+    c.execute('CREATE INDEX IF NOT EXISTS idx_auth_passkeys_user ON auth_passkeys(user_id,created_at)')
+    c.execute("CREATE TABLE IF NOT EXISTS auth_passkey_challenges (id_hash TEXT PRIMARY KEY, challenge TEXT NOT NULL, user_id TEXT, purpose TEXT NOT NULL CHECK(purpose IN ('registration','authentication')), expires_at TEXT NOT NULL, created_at TEXT NOT NULL)")
+    c.execute("CREATE TABLE IF NOT EXISTS push_subscriptions (id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES auth_users(id) ON DELETE CASCADE, endpoint TEXT NOT NULL UNIQUE, subscription_json TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)")
+    c.execute('CREATE INDEX IF NOT EXISTS idx_push_subscriptions_user ON push_subscriptions(user_id)')
     c.execute("CREATE TABLE IF NOT EXISTS user_portal_roles (id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES auth_users(id) ON DELETE CASCADE, portal_role TEXT NOT NULL CHECK(portal_role IN ('teacher','parent')), granted_by TEXT NOT NULL, granted_at TEXT NOT NULL, revoked_at TEXT)")
     c.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_user_portal_roles_active ON user_portal_roles(user_id,portal_role) WHERE revoked_at IS NULL")
     c.execute("CREATE TABLE IF NOT EXISTS staff_bank_change_requests (id TEXT PRIMARY KEY, staff_id TEXT NOT NULL, user_id TEXT NOT NULL, encrypted_payload TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','approved','rejected')), submitted_at TEXT NOT NULL, reviewed_by TEXT, reviewed_at TEXT, decision_note TEXT)")
@@ -1496,14 +1606,27 @@ def notification_preferences():
     user = current_user()
     if request.method == 'GET':
         with db() as c:
-            row = c.execute('SELECT email_enabled,preferences_json FROM notification_preferences WHERE user_id=?', (user['id'],)).fetchone()
+            row = c.execute(
+                'SELECT email_enabled,preferences_json,push_categories_json FROM notification_preferences WHERE user_id=?',
+                (user['id'],),
+            ).fetchone()
         preferences = dict(DEFAULT_NOTIFICATION_PREFERENCES)
+        push_preferences = dict(DEFAULT_PUSH_PREFERENCES)
         if row:
             try:
                 saved_preferences = json.loads(row['preferences_json'] or '{}')
                 if isinstance(saved_preferences, dict): preferences.update(saved_preferences)
             except (TypeError, ValueError):
                 app.logger.warning('Invalid saved notification preferences for user %s; using defaults', user['id'])
+            try:
+                saved_push_preferences = json.loads(row['push_categories_json'] or '{}')
+                if isinstance(saved_push_preferences, dict):
+                    push_preferences.update({
+                        key: value for key, value in saved_push_preferences.items()
+                        if key in NOTIFICATION_CATEGORIES and isinstance(value, bool)
+                    })
+            except (TypeError, ValueError):
+                app.logger.warning('Invalid saved push preferences for user %s; using defaults', user['id'])
         try:
             email_configured = email_provider_is_configured()
         except Exception:
@@ -1511,8 +1634,21 @@ def notification_preferences():
             # settings need a SECRET_KEY recovery/rotation.
             app.logger.exception('Email configuration could not be read while loading notification preferences')
             email_configured = False
-        return jsonify(email_enabled=bool(row['email_enabled']) if row else True, categories=preferences,
-                       email_configured=email_configured)
+        push_config = web_push_configuration()
+        with db() as c:
+            subscription_count = c.execute(
+                'SELECT COUNT(*) AS count FROM push_subscriptions WHERE user_id=?',
+                (user['id'],),
+            ).fetchone()['count']
+        return jsonify(
+            email_enabled=bool(row['email_enabled']) if row else True,
+            categories=preferences,
+            email_configured=email_configured,
+            push_categories=push_preferences,
+            push_configured=push_config['configured'],
+            push_public_key=push_config['public_key'],
+            push_subscribed=bool(subscription_count),
+        )
 
     body = request.get_json(silent=True) or {}
     categories = body.get('categories')
@@ -1520,13 +1656,103 @@ def notification_preferences():
         return jsonify(error='Email preference and notification categories are required.'), 400
     if set(categories) != set(NOTIFICATION_CATEGORIES) or any(not isinstance(value, bool) for value in categories.values()):
         return jsonify(error='Provide a true or false preference for every notification category.'), 400
+    push_categories = body.get('push_categories')
+    if push_categories is not None and (
+        not isinstance(push_categories, dict)
+        or set(push_categories) != set(NOTIFICATION_CATEGORIES)
+        or any(not isinstance(value, bool) for value in push_categories.values())
+    ):
+        return jsonify(error='Provide a true or false push preference for every notification category.'), 400
     with db() as c:
+        existing = c.execute(
+            'SELECT push_categories_json FROM notification_preferences WHERE user_id=?',
+            (user['id'],),
+        ).fetchone()
+        saved_push_categories = existing['push_categories_json'] if existing else '{}'
+        if push_categories is not None:
+            saved_push_categories = json.dumps(push_categories)
         c.execute(
-            'INSERT INTO notification_preferences(user_id,email_enabled,preferences_json,updated_at) VALUES(?,?,?,?) '
-            'ON CONFLICT(user_id) DO UPDATE SET email_enabled=excluded.email_enabled,preferences_json=excluded.preferences_json,updated_at=excluded.updated_at',
-            (user['id'], int(body['email_enabled']), json.dumps(categories), now()),
+            'INSERT INTO notification_preferences(user_id,email_enabled,preferences_json,push_categories_json,updated_at) VALUES(?,?,?,?,?) '
+            'ON CONFLICT(user_id) DO UPDATE SET email_enabled=excluded.email_enabled,preferences_json=excluded.preferences_json,push_categories_json=excluded.push_categories_json,updated_at=excluded.updated_at',
+            (user['id'], int(body['email_enabled']), json.dumps(categories), saved_push_categories, now()),
         )
     return jsonify(ok=True)
+
+
+@app.post('/api/push/subscriptions')
+@login_required
+def push_subscription_create():
+    if not web_push_configuration()['configured']:
+        return jsonify(error='Browser push is not configured on this server.'), 503
+    body = request.get_json(silent=True) or {}
+    subscription = body.get('subscription')
+    if not isinstance(subscription, dict):
+        return jsonify(error='A browser push subscription is required.'), 400
+    endpoint = subscription.get('endpoint')
+    keys = subscription.get('keys')
+    if (
+        not valid_push_endpoint(endpoint)
+        or not isinstance(keys, dict)
+        or not isinstance(keys.get('p256dh'), str)
+        or not isinstance(keys.get('auth'), str)
+        or not re.fullmatch(r'[A-Za-z0-9_-]{40,200}', keys['p256dh'])
+        or not re.fullmatch(r'[A-Za-z0-9_-]{16,64}', keys['auth'])
+    ):
+        return jsonify(error='The browser returned an invalid push subscription.'), 400
+    try:
+        p256dh = _b64url_decode(keys['p256dh'])
+        auth_key = _b64url_decode(keys['auth'])
+    except ValueError:
+        return jsonify(error='The browser returned invalid push encryption keys.'), 400
+    if len(p256dh) != 65 or len(auth_key) != 16:
+        return jsonify(error='The browser returned invalid push encryption keys.'), 400
+    user = current_user()
+    safe_subscription = {
+        'endpoint': endpoint,
+        'keys': {'p256dh': keys['p256dh'], 'auth': keys['auth']},
+    }
+    if isinstance(subscription.get('expirationTime'), (int, float)):
+        safe_subscription['expirationTime'] = subscription['expirationTime']
+    stamp = now()
+    with db() as c:
+        c.execute(
+            'INSERT INTO push_subscriptions(id,user_id,endpoint,subscription_json,created_at,updated_at) VALUES(?,?,?,?,?,?) '
+            'ON CONFLICT(endpoint) DO UPDATE SET user_id=excluded.user_id,subscription_json=excluded.subscription_json,updated_at=excluded.updated_at',
+            (str(uuid.uuid4()), user['id'], endpoint, json.dumps(safe_subscription), stamp, stamp),
+        )
+    return jsonify(ok=True)
+
+
+@app.post('/api/push/subscriptions/status')
+@login_required
+def push_subscription_status():
+    body = request.get_json(silent=True) or {}
+    endpoint = body.get('endpoint')
+    if not valid_push_endpoint(endpoint):
+        return jsonify(error='A valid browser push endpoint is required.'), 400
+    user = current_user()
+    with db() as c:
+        row = c.execute(
+            'SELECT 1 FROM push_subscriptions WHERE user_id=? AND endpoint=?',
+            (user['id'], endpoint),
+        ).fetchone()
+    return jsonify(subscribed=bool(row))
+
+
+@app.delete('/api/push/subscriptions')
+@login_required
+def push_subscription_delete():
+    body = request.get_json(silent=True) or {}
+    endpoint = body.get('endpoint')
+    if not valid_push_endpoint(endpoint):
+        return jsonify(error='A valid browser push endpoint is required.'), 400
+    user = current_user()
+    with db() as c:
+        deleted = c.execute(
+            'DELETE FROM push_subscriptions WHERE user_id=? AND endpoint=?',
+            (user['id'], endpoint),
+        )
+    return jsonify(ok=True, removed=bool(deleted.rowcount))
 
 
 @app.get('/api/notifications')
@@ -3529,6 +3755,116 @@ def admission_application_decision(application_id):
     return jsonify(ok=True, status='exam_scheduled')
 
 
+def passkey_relying_party():
+    configured_origin = (
+        os.environ.get('PUBLIC_BASE_URL', '').strip()
+        or os.environ.get('RENDER_EXTERNAL_URL', '').strip()
+        or request.host_url.rstrip('/')
+    )
+    configured = urlsplit(configured_origin)
+    if not configured.hostname or configured.scheme not in ('http', 'https'):
+        raise ValueError('Passkeys need a valid public application origin.')
+    allowed_origins = {
+        item.strip().rstrip('/')
+        for item in os.environ.get('CORS_ALLOWED_ORIGINS', '').split(',')
+        if item.strip()
+    }
+    request_origin = request.headers.get('Origin', '').rstrip('/')
+    expected_origin = f'{configured.scheme}://{configured.netloc}'
+    if request_origin:
+        requested = urlsplit(request_origin)
+        local_development_origin = (
+            os.environ.get('APP_ENV', 'development').lower() != 'production'
+            and requested.scheme == 'http'
+            and requested.hostname in ('localhost', '127.0.0.1', '::1')
+            and configured.hostname in ('localhost', '127.0.0.1', '::1')
+        )
+        if request_origin != expected_origin and request_origin not in allowed_origins and not local_development_origin:
+            raise ValueError('This browser origin is not configured for passkeys.')
+        expected_origin = request_origin
+    expected = urlsplit(expected_origin)
+    if expected.scheme != 'https' and expected.hostname not in ('localhost', '127.0.0.1', '::1'):
+        raise ValueError('Passkeys require HTTPS outside localhost.')
+    return expected.hostname, expected_origin
+
+
+def _b64url_encode(value):
+    return base64.urlsafe_b64encode(value).decode('ascii').rstrip('=')
+
+
+def _b64url_decode(value):
+    if not isinstance(value, str) or not re.fullmatch(r'[A-Za-z0-9_-]+', value):
+        raise ValueError('Invalid base64url value.')
+    return base64.urlsafe_b64decode(value + '=' * (-len(value) % 4))
+
+
+def create_passkey_challenge(purpose, user_id, challenge):
+    challenge_id = secrets.token_urlsafe(32)
+    with db() as c:
+        c.execute('DELETE FROM auth_passkey_challenges WHERE expires_at<?', (now(),))
+        c.execute(
+            'INSERT INTO auth_passkey_challenges(id_hash,challenge,user_id,purpose,expires_at,created_at) VALUES(?,?,?,?,?,?)',
+            (
+                sha256(challenge_id.encode()).hexdigest(),
+                _b64url_encode(challenge),
+                user_id,
+                purpose,
+                (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat(),
+                now(),
+            ),
+        )
+    return challenge_id
+
+
+def consume_passkey_challenge(challenge_id, purpose, user_id=None):
+    if not isinstance(challenge_id, str) or len(challenge_id) > 256:
+        return None
+    params = [sha256(challenge_id.encode()).hexdigest(), purpose]
+    query = 'DELETE FROM auth_passkey_challenges WHERE id_hash=? AND purpose=?'
+    if user_id is not None:
+        query += ' AND user_id=?'
+        params.append(user_id)
+    query += ' RETURNING challenge,user_id,expires_at'
+    with db() as c:
+        row = c.execute(query, tuple(params)).fetchone()
+    if not row or row['expires_at'] < now():
+        return None
+    return row
+
+
+def start_privileged_login_mfa(user_row):
+    challenge_id = secrets.token_urlsafe(32)
+    code = f'{secrets.randbelow(900000) + 100000}'
+    expires = (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat()
+    with db() as c:
+        c.execute('DELETE FROM login_mfa_challenges WHERE user_id=?', (user_row['id'],))
+        c.execute(
+            'INSERT INTO login_mfa_challenges(challenge_hash,user_id,code_hash,expires_at,created_at) VALUES(?,?,?,?,?)',
+            (sha256(challenge_id.encode()).hexdigest(), user_row['id'], generate_password_hash(code), expires, now()),
+        )
+    school_name = 'Your School'
+    sent, error = send_mail(
+        user_row['email'],
+        f'{school_name} privileged sign-in code',
+        f'Use this one-time code to finish signing in to {school_name}:\n\n{code}\n\n'
+        'This code expires in 10 minutes. Do not share it with anyone.',
+    )
+    local_code = not sent and os.environ.get('APP_ENV', 'development').lower() != 'production'
+    if not sent and not local_code:
+        with db() as c:
+            c.execute('DELETE FROM login_mfa_challenges WHERE challenge_hash=?', (sha256(challenge_id.encode()).hexdigest(),))
+        app.logger.warning('Privileged sign-in code was not delivered for user %s: %s', user_row['id'], error or 'Email delivery failed.')
+        return jsonify(error='The sign-in security code could not be sent. Contact the school administrator.'), 503
+    audit({'id': user_row['id'], 'role': user_row['role'], 'email': user_row['email']},
+          'privileged_login_code_sent', 'auth_user', user_row['id'], {'email_sent': sent})
+    return jsonify(
+        mfa_required=True,
+        challenge_id=challenge_id,
+        email_hint=_masked_email(user_row['email']),
+        local_mfa_code=code if local_code else None,
+    )
+
+
 @app.post('/api/auth/login')
 def auth_login():
     body=request.get_json(silent=True) or {}; email=str(body.get('email','')).strip().lower(); password=str(body.get('password','')); ip=request.remote_addr or 'unknown'
@@ -3547,37 +3883,189 @@ def auth_login():
     if not row['email_verified']: return jsonify(error='Verify your email address before signing in.'),403
     if row['account_status'] != 'active': return jsonify(error='Your account is not active. Contact the school administrator.'),403
     if str(row['role']).lower() in PRIVILEGED_MFA_ROLES:
-        challenge_id=secrets.token_urlsafe(32)
-        code=f'{secrets.randbelow(900000)+100000}'
-        expires=(datetime.now(timezone.utc)+timedelta(minutes=10)).isoformat()
-        with db() as c:
-            c.execute('DELETE FROM login_mfa_challenges WHERE user_id=?',(row['id'],))
-            c.execute(
-                'INSERT INTO login_mfa_challenges(challenge_hash,user_id,code_hash,expires_at,created_at) VALUES(?,?,?,?,?)',
-                (sha256(challenge_id.encode()).hexdigest(),row['id'],generate_password_hash(code),expires,now()),
-            )
-        school_name='Your School'
-        sent,error=send_mail(
-            email,
-            f'{school_name} privileged sign-in code',
-            f'Use this one-time code to finish signing in to {school_name}:\n\n{code}\n\n'
-            'This code expires in 10 minutes. Do not share it with anyone.',
-        )
-        local_code=not sent and os.environ.get('APP_ENV','development').lower()!='production'
-        if not sent and not local_code:
-            with db() as c:
-                c.execute('DELETE FROM login_mfa_challenges WHERE challenge_hash=?',(sha256(challenge_id.encode()).hexdigest(),))
-            app.logger.warning('Privileged sign-in code was not delivered for user %s: %s',row['id'],error or 'Email delivery failed.')
-            return jsonify(error='The sign-in security code could not be sent. Contact the school administrator.'),503
-        audit({'id':row['id'],'role':row['role'],'email':email},'privileged_login_code_sent','auth_user',row['id'],{'email_sent':sent})
-        return jsonify(
-            mfa_required=True,
-            challenge_id=challenge_id,
-            email_hint=_masked_email(email),
-            local_mfa_code=code if local_code else None,
-        )
+        return start_privileged_login_mfa(row)
     session.clear(); session['user_id']=row['id']; session['session_version']=row['session_version']; session.permanent=True
     return jsonify({'user':current_user()})
+
+
+@app.get('/api/auth/passkeys')
+@login_required
+def auth_passkeys():
+    user = current_user()
+    with db() as c:
+        rows = c.execute(
+            'SELECT credential_id,created_at,last_used_at FROM auth_passkeys WHERE user_id=? ORDER BY created_at',
+            (user['id'],),
+        ).fetchall()
+    return jsonify(items=[dict(row) for row in rows])
+
+
+@app.post('/api/auth/passkeys/registration/options')
+@login_required
+def auth_passkey_registration_options():
+    user = current_user()
+    try:
+        rp_id, _origin = passkey_relying_party()
+    except ValueError as error:
+        return jsonify(error=str(error)), 400
+    with db() as c:
+        rows = c.execute('SELECT credential_id FROM auth_passkeys WHERE user_id=?', (user['id'],)).fetchall()
+    excluded = [PublicKeyCredentialDescriptor(id=_b64url_decode(row['credential_id'])) for row in rows]
+    options = generate_registration_options(
+        rp_id=rp_id,
+        rp_name='School Management Portal',
+        user_id=user['id'].encode('utf-8'),
+        user_name=user['email'],
+        user_display_name=user.get('full_name') or user['email'],
+        authenticator_selection=AuthenticatorSelectionCriteria(
+            resident_key=ResidentKeyRequirement.REQUIRED,
+            require_resident_key=True,
+            user_verification=UserVerificationRequirement.REQUIRED,
+        ),
+        exclude_credentials=excluded,
+    )
+    challenge_id = create_passkey_challenge('registration', user['id'], options.challenge)
+    return jsonify(options=json.loads(options_to_json(options)), challenge_id=challenge_id)
+
+
+@app.post('/api/auth/passkeys/registration/verify')
+@login_required
+def auth_passkey_registration_verify():
+    user = current_user()
+    body = request.get_json(silent=True) or {}
+    credential = body.get('credential')
+    if not isinstance(credential, dict) or not isinstance(credential.get('response'), dict):
+        return jsonify(error='Passkey registration data is incomplete.'), 400
+    challenge = consume_passkey_challenge(body.get('challenge_id'), 'registration', user['id'])
+    if not challenge:
+        return jsonify(error='The passkey setup has expired. Start again.'), 400
+    try:
+        rp_id, origin = passkey_relying_party()
+        verified = verify_registration_response(
+            credential=credential,
+            expected_challenge=_b64url_decode(challenge['challenge']),
+            expected_rp_id=rp_id,
+            expected_origin=origin,
+            require_user_verification=True,
+        )
+    except (WebAuthnException, ValueError) as error:
+        app.logger.info('Passkey registration verification failed for user %s: %s', user['id'], type(error).__name__)
+        return jsonify(error='The device could not verify this passkey. Start setup again.'), 400
+    credential_id = _b64url_encode(verified.credential_id)
+    response_data = credential.get('response') or {}
+    transports = response_data.get('transports') if isinstance(response_data.get('transports'), list) else []
+    transports = [value for value in transports if value in ('ble', 'hybrid', 'internal', 'nfc', 'usb')]
+    try:
+        with db() as c:
+            c.execute(
+                'INSERT INTO auth_passkeys(credential_id,user_id,credential_public_key,sign_count,transports_json,created_at) VALUES(?,?,?,?,?,?)',
+                (
+                    credential_id,
+                    user['id'],
+                    _b64url_encode(verified.credential_public_key),
+                    verified.sign_count,
+                    json.dumps(transports),
+                    now(),
+                ),
+            )
+    except integrity_errors():
+        return jsonify(error='This passkey is already registered to an account.'), 409
+    audit(user, 'passkey_registered', 'auth_user', user['id'])
+    return jsonify(ok=True, credential_id=credential_id)
+
+
+@app.delete('/api/auth/passkeys/<credential_id>')
+@login_required
+def auth_passkey_delete(credential_id):
+    user = current_user()
+    with db() as c:
+        deleted = c.execute(
+            'DELETE FROM auth_passkeys WHERE credential_id=? AND user_id=?',
+            (credential_id, user['id']),
+        )
+    if not deleted.rowcount:
+        return jsonify(error='Passkey not found.'), 404
+    audit(user, 'passkey_removed', 'auth_user', user['id'])
+    return jsonify(ok=True)
+
+
+@app.post('/api/auth/passkeys/authentication/options')
+def auth_passkey_authentication_options():
+    if consume_request_rate_limit('auth-passkey-options', identity_limit=10, ip_limit=30, window_minutes=15):
+        return jsonify(error='Too many passkey sign-in attempts. Wait before trying again.'), 429
+    try:
+        rp_id, _origin = passkey_relying_party()
+    except ValueError as error:
+        return jsonify(error=str(error)), 400
+    options = generate_authentication_options(
+        rp_id=rp_id,
+        user_verification=UserVerificationRequirement.REQUIRED,
+    )
+    challenge_id = create_passkey_challenge('authentication', None, options.challenge)
+    return jsonify(options=json.loads(options_to_json(options)), challenge_id=challenge_id)
+
+
+@app.post('/api/auth/passkeys/authentication/verify')
+def auth_passkey_authentication_verify():
+    if consume_request_rate_limit('auth-passkey-verify', identity_limit=10, ip_limit=30, window_minutes=15):
+        return jsonify(error='Too many passkey sign-in attempts. Wait before trying again.'), 429
+    body = request.get_json(silent=True) or {}
+    credential = body.get('credential')
+    if not isinstance(credential, dict) or not isinstance(credential.get('response'), dict):
+        return jsonify(error='Passkey sign-in data is incomplete.'), 400
+    challenge = consume_passkey_challenge(body.get('challenge_id'), 'authentication')
+    if not challenge:
+        return jsonify(error='The passkey sign-in has expired. Try again.'), 400
+    try:
+        credential_id = _b64url_encode(_b64url_decode(credential.get('rawId') or credential.get('id')))
+    except ValueError:
+        return jsonify(error='The passkey sign-in could not be verified.'), 401
+    with db() as c:
+        passkey = c.execute(
+            'SELECT credential_id,user_id,credential_public_key,sign_count FROM auth_passkeys WHERE credential_id=?',
+            (credential_id,),
+        ).fetchone()
+        user_row = c.execute(
+            "SELECT id,email,role,account_status,email_verified,session_version FROM auth_users WHERE id=?",
+            (passkey['user_id'],),
+        ).fetchone() if passkey else None
+    if not passkey or not user_row or user_row['account_status'] != 'active' or not user_row['email_verified']:
+        return jsonify(error='The passkey sign-in could not be verified.'), 401
+    user_handle = credential['response'].get('userHandle')
+    if user_handle:
+        try:
+            if _b64url_decode(user_handle) != user_row['id'].encode('utf-8'):
+                return jsonify(error='The passkey sign-in could not be verified.'), 401
+        except ValueError:
+            return jsonify(error='The passkey sign-in could not be verified.'), 401
+    try:
+        rp_id, origin = passkey_relying_party()
+        verified = verify_authentication_response(
+            credential=credential,
+            expected_challenge=_b64url_decode(challenge['challenge']),
+            expected_rp_id=rp_id,
+            expected_origin=origin,
+            credential_public_key=_b64url_decode(passkey['credential_public_key']),
+            credential_current_sign_count=int(passkey['sign_count']),
+            require_user_verification=True,
+        )
+    except (WebAuthnException, ValueError) as error:
+        app.logger.info('Passkey sign-in verification failed: %s', type(error).__name__)
+        return jsonify(error='The passkey sign-in could not be verified.'), 401
+    with db() as c:
+        c.execute(
+            'UPDATE auth_passkeys SET sign_count=?,last_used_at=? WHERE credential_id=? AND user_id=?',
+            (verified.new_sign_count, now(), credential_id, user_row['id']),
+        )
+    if str(user_row['role']).lower() in PRIVILEGED_MFA_ROLES:
+        return start_privileged_login_mfa(user_row)
+    session.clear()
+    session['user_id'] = user_row['id']
+    session['session_version'] = user_row['session_version']
+    session.permanent = True
+    user = current_user()
+    audit(user, 'passkey_login_completed', 'auth_user', user_row['id'])
+    return jsonify({'user': user})
 
 
 @app.post('/api/auth/mfa/verify')

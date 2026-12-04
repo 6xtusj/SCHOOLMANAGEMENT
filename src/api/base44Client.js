@@ -60,6 +60,12 @@ const auth = {
   switchPortalRole: (role) => request('/auth/portal-role', { method: 'POST', body: JSON.stringify({ role }) }),
   isAuthenticated: async () => { try { await request('/auth/me'); return true; } catch { return false; } },
   loginViaEmailPassword: (email, password) => request('/auth/login', { method: 'POST', body: JSON.stringify({ email, password }) }),
+  passkeys: () => request('/auth/passkeys'),
+  passkeyRegistrationOptions: () => request('/auth/passkeys/registration/options', { method: 'POST', body: JSON.stringify({}) }),
+  verifyPasskeyRegistration: (challengeId, credential) => request('/auth/passkeys/registration/verify', { method: 'POST', body: JSON.stringify({ challenge_id: challengeId, credential }) }),
+  removePasskey: (credentialId) => request(`/auth/passkeys/${encodeURIComponent(credentialId)}`, { method: 'DELETE' }),
+  passkeyAuthenticationOptions: () => request('/auth/passkeys/authentication/options', { method: 'POST', body: JSON.stringify({}) }),
+  verifyPasskeyAuthentication: (challengeId, credential) => request('/auth/passkeys/authentication/verify', { method: 'POST', body: JSON.stringify({ challenge_id: challengeId, credential }) }),
   verifyLoginOtp: (challengeId, code) => request('/auth/mfa/verify', { method: 'POST', body: JSON.stringify({ challenge_id: challengeId, code }) }),
   resendLoginOtp: (challengeId) => request('/auth/mfa/resend', { method: 'POST', body: JSON.stringify({ challenge_id: challengeId }) }),
   requestEmailChange: (newEmail, password) => request('/account/email-change/request', { method: 'POST', body: JSON.stringify({ new_email: newEmail, password }) }),
@@ -75,8 +81,16 @@ const auth = {
   resetPasswordRequest: (email) => request('/auth/password/request', { method: 'POST', body: JSON.stringify({ email }) }),
   resetPassword: ({ resetToken, newPassword }) => request('/auth/password/reset', { method: 'POST', body: JSON.stringify({ token: resetToken, password: newPassword }) }),
 };
+const notifications = {
+  getPreferences: () => request('/notifications/preferences'),
+  updatePreferences: (payload) => request('/notifications/preferences', { method: 'PUT', body: JSON.stringify(payload) }),
+  savePushSubscription: (subscription) => request('/push/subscriptions', { method: 'POST', body: JSON.stringify({ subscription }) }),
+  checkPushSubscription: (endpoint) => request('/push/subscriptions/status', { method: 'POST', body: JSON.stringify({ endpoint }) }),
+  removePushSubscription: (endpoint) => request('/push/subscriptions', { method: 'DELETE', body: JSON.stringify({ endpoint }) }),
+};
 const base44 = {
   auth,
+  notifications,
   entities,
   parent: { children: () => request('/parent/children') },
   classArms: {

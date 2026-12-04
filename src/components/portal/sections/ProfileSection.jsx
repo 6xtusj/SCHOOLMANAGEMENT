@@ -5,7 +5,8 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Image } from '@/components/ui/image';
-import { Loader2, Upload, UserCircle2, Mail, ShieldCheck, IdCard, Printer } from 'lucide-react';
+import { Fingerprint, KeyRound, Loader2, Upload, UserCircle2, Mail, ShieldCheck, IdCard, Printer, Trash2 } from 'lucide-react';
+import { registerPasskey } from '@/lib/passkeys';
 
 // Shared by all portal roles. Email changes are verified independently by OTP.
 export default function ProfileSection({ student, settings, profile, user, staffProfile = null, promotionHistory = [], transferHistory = [], onSaved }) {
@@ -27,13 +28,55 @@ export default function ProfileSection({ student, settings, profile, user, staff
   const [emailBusy, setEmailBusy] = useState(false);
   const [emailMessage, setEmailMessage] = useState('');
   const [emailError, setEmailError] = useState('');
+  const [passkeys, setPasskeys] = useState([]);
+  const [passkeyLoading, setPasskeyLoading] = useState(true);
+  const [passkeyBusy, setPasskeyBusy] = useState(false);
+  const [passkeyError, setPasskeyError] = useState('');
+  const [passkeyMessage, setPasskeyMessage] = useState('');
+  const supportsPasskey = typeof window !== 'undefined'
+    && window.isSecureContext
+    && !!window.PublicKeyCredential
+    && !!navigator.credentials;
   const canManageBankDetails = ['teacher', 'staff', 'principal', 'bursar', 'librarian', 'admin'].includes(user?.primary_role || user?.role);
   const [bankDetails, setBankDetails] = useState({ bank_name: '', account_name: '', account_number: '' });
   const [bankBusy, setBankBusy] = useState(false);
   const [bankMessage, setBankMessage] = useState('');
   const [bankError, setBankError] = useState('');
   useEffect(() => { if (!canManageBankDetails) return; fetch('/api/payroll/my-bank-details', { credentials: 'include' }).then(async response => { const data = await response.json().catch(() => ({})); if (!response.ok) throw new Error(data.error || 'Could not load your payment details.'); setBankDetails(data); }).catch(error => setBankError(error.message)); }, [user?.email, user?.role]);
+  useEffect(() => {
+    let active = true;
+    setPasskeyLoading(true);
+    base44.auth.passkeys()
+      .then((result) => { if (active) setPasskeys(result.items || []); })
+      .catch((error) => { if (active) setPasskeyError(error.message || 'Could not load passkeys.'); })
+      .finally(() => { if (active) setPasskeyLoading(false); });
+    return () => { active = false; };
+  }, [user?.id]);
   const set = (key, value) => setForm((f) => ({ ...f, [key]: value }));
+
+  const addPasskey = async () => {
+    setPasskeyBusy(true); setPasskeyError(''); setPasskeyMessage('');
+    try {
+      await registerPasskey();
+      const result = await base44.auth.passkeys();
+      setPasskeys(result.items || []);
+      setPasskeyMessage('Passkey added. You can use it the next time you sign in.');
+    } catch (error) {
+      setPasskeyError(error.message || 'Could not add this passkey.');
+    } finally { setPasskeyBusy(false); }
+  };
+
+  const removePasskey = async (credentialId) => {
+    if (!window.confirm('Remove this passkey from your account? You can still sign in with your password.')) return;
+    setPasskeyBusy(true); setPasskeyError(''); setPasskeyMessage('');
+    try {
+      await base44.auth.removePasskey(credentialId);
+      setPasskeys((current) => current.filter((passkey) => passkey.credential_id !== credentialId));
+      setPasskeyMessage('Passkey removed.');
+    } catch (error) {
+      setPasskeyError(error.message || 'Could not remove this passkey.');
+    } finally { setPasskeyBusy(false); }
+  };
 
   useEffect(() => {
     setForm({ full_name: source.full_name || user?.full_name || '', date_of_birth: source.date_of_birth || '', gender: source.gender || '', nationality: source.nationality || '', phone: source.phone || '', address: source.address || '', photo_url: source.photo_url || '' });
@@ -137,6 +180,26 @@ export default function ProfileSection({ student, settings, profile, user, staff
           </section>}
           {isStudent && (promotionHistory.length > 0 || transferHistory.length > 0) && <section className="space-y-2 border-t pt-4"><h3 className="text-sm font-semibold">Class history</h3>{promotionHistory.map((record) => <div key={`promotion-${record.id}`} className="rounded-md bg-muted/40 p-2 text-xs"><p><span className="font-medium">Promotion:</span> {record.from_class || 'New admission'} → {record.to_class}</p><p className="text-muted-foreground">{record.session_id} · {record.promotion_date}</p></div>)}{transferHistory.map((record) => <div key={`transfer-${record.id}`} className="rounded-md bg-muted/40 p-2 text-xs"><p><span className="font-medium">Transfer:</span> {record.from_class || 'Previous class'} → {record.to_class}</p><p className="text-muted-foreground">{record.transfer_date}{record.reason ? ` · ${record.reason}` : ''}</p></div>)}</section>}
           <div className="flex items-center gap-3"><Button onClick={save} disabled={saving}>{saving && <Loader2 className="mr-2 h-4 w-4 animate-spin" />} Save changes</Button>{saved && <span className="text-xs text-success">Profile updated</span>}</div>
+        </section>
+        <section className="surface space-y-3 p-5">
+          <div className="flex items-center gap-2"><Fingerprint className="h-4 w-4 text-primary" /><h2 className="text-sm font-semibold">Passkey sign-in</h2></div>
+          <p className="text-xs text-muted-foreground">Add a passkey on this device to sign in with Face ID, fingerprint, or your device passcode. Your biometric data and device passcode stay on your device. Password sign-in remains available; privileged staff still verify their email at sign-in.</p>
+          {!supportsPasskey && <p className="rounded-md bg-warning/10 p-3 text-xs text-warning">Passkeys require a supported browser on HTTPS (localhost is supported for development).</p>}
+          {passkeyLoading ? <p className="text-xs text-muted-foreground">Loading your registered passkeys…</p> : passkeys.length > 0 ? (
+            <div className="space-y-2">
+              {passkeys.map((passkey, index) => (
+                <div key={passkey.credential_id} className="flex items-center justify-between gap-3 rounded-md border p-3">
+                  <div className="flex items-center gap-2"><KeyRound className="h-4 w-4 text-muted-foreground" /><div><p className="text-sm font-medium">Passkey {index + 1}</p><p className="text-xs text-muted-foreground">Added {new Date(passkey.created_at).toLocaleDateString()}</p></div></div>
+                  <Button type="button" variant="outline" size="sm" className="gap-1" onClick={() => removePasskey(passkey.credential_id)} disabled={passkeyBusy}><Trash2 className="h-3.5 w-3.5" /> Remove</Button>
+                </div>
+              ))}
+            </div>
+          ) : !passkeyLoading && <p className="text-xs text-muted-foreground">No passkeys have been added to this account.</p>}
+          <Button type="button" variant="outline" size="sm" onClick={addPasskey} disabled={!supportsPasskey || passkeyBusy}>
+            {passkeyBusy && <Loader2 className="mr-2 h-4 w-4 animate-spin" />} Add a passkey on this device
+          </Button>
+          {passkeyMessage && <p role="status" className="text-xs text-success">{passkeyMessage}</p>}
+          {passkeyError && <p role="alert" className="text-xs text-destructive">{passkeyError}</p>}
         </section>
         <section className="surface space-y-3 p-5">
           <div className="flex items-center gap-2"><Mail className="h-4 w-4 text-primary" /><h2 className="text-sm font-semibold">Login email address</h2></div>

@@ -16,7 +16,29 @@ The backend enforces role permissions and validates sensitive writes. Only Bursa
 
 The portal layout adapts to phone screens, including a collapsible navigation drawer, touch-sized controls and horizontally scrollable data tables. After deployment over HTTPS, users can install the portal from the **Install app** action in the portal menu; on iPhone/iPad, open the site in Safari and choose **Share → Add to Home Screen**. The app uses the manifest icons and theme colors for the installed app and its launch screen. The service worker caches only the static app shell and assets; signing in and loading school data still require a network connection.
 
-Principal, Bursar and School Nurse accounts must verify a one-time email code at sign-in. Admin accounts sign in with email and password directly. Production sign-in for MFA-enabled roles fails closed if the configured email provider cannot deliver the code; configure and test school email before enabling those staff accounts.
+Users can add a passkey in **Profile & settings** and then sign in with the device's Face ID, fingerprint or device passcode instead of entering their email and password. Passkeys are tied to the website and device credential; the school never receives or stores biometric data or a device PIN. Password sign-in remains available as a recovery method. Principal, Bursar and School Nurse accounts still verify a one-time email code after passkey sign-in. Passkeys require HTTPS (localhost is supported for development).
+
+**Notification settings** lets each user enable browser push on a device and choose which portal categories can send push alerts. Push is off by default; existing in-app alerts and email preferences are unchanged. Browser permission must be granted by the user. For iPhone/iPad, install the site to the Home Screen before enabling push. Push message previews use generic text so private student or finance details are not exposed on a lock screen.
+
+To configure browser push delivery, generate a VAPID key pair locally and set `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, and `VAPID_SUBJECT` in the server environment (never expose the private key in frontend code or a `VITE_*` setting). For example:
+
+```python
+import base64
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+from py_vapid import Vapid
+
+vapid = Vapid()
+vapid.generate_keys()
+public_key = vapid.public_key.public_bytes(
+    Encoding.X962,
+    PublicFormat.UncompressedPoint,
+)
+print("VAPID_PUBLIC_KEY=" + base64.urlsafe_b64encode(public_key).decode().rstrip("="))
+private_key = vapid.private_key.private_numbers().private_value.to_bytes(32, "big")
+print("VAPID_PRIVATE_KEY=" + base64.urlsafe_b64encode(private_key).decode().rstrip("="))
+```
+
+Keep the generated private key in the deployment's secret environment, and set `VAPID_SUBJECT` to a monitored `mailto:` address. Without all three settings, users can still use in-app and email notifications, but push delivery remains unavailable.
 
 All portal roles can change their login email from **Profile & settings → Login email address**. The account holder must re-enter the current password and verify a code sent to the new address. This is separate from changing contact details on a student or staff record.
 

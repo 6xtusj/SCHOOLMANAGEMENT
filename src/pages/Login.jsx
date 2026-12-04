@@ -4,10 +4,11 @@ import { base44 } from "@/api/base44Client";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { LogIn, Mail, Lock, Loader2 } from "lucide-react";
+import { Fingerprint, LogIn, Mail, Lock, Loader2 } from "lucide-react";
 import AuthLayout from "@/components/AuthLayout";
 import GoogleIcon from "@/components/GoogleIcon";
 import { safeReturnTo } from "@/lib/authReturnTo";
+import { signInWithPasskey } from "@/lib/passkeys";
 
 export default function Login() {
   const [email, setEmail] = useState("");
@@ -17,6 +18,10 @@ export default function Login() {
   const [mfaChallenge, setMfaChallenge] = useState(null);
   const [mfaCode, setMfaCode] = useState("");
   const [localMfaCode, setLocalMfaCode] = useState("");
+  const supportsPasskey = typeof window !== "undefined"
+    && window.isSecureContext
+    && !!window.PublicKeyCredential
+    && !!navigator.credentials;
   // Post-login destination (e.g. the MCP OAuth consent page sends users here
   // with returnTo so the grant flow can resume). Same-origin paths only.
   const returnTo = safeReturnTo('/workspace');
@@ -36,6 +41,25 @@ export default function Login() {
       window.location.href = returnTo;
     } catch (err) {
       setError(err.message || "Invalid email or password");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handlePasskey = async () => {
+    setError("");
+    setLoading(true);
+    try {
+      const result = await signInWithPasskey();
+      if (result?.mfa_required) {
+        setMfaChallenge(result);
+        setLocalMfaCode(result.local_mfa_code || "");
+        setMfaCode("");
+        return;
+      }
+      window.location.href = returnTo;
+    } catch (err) {
+      setError(err.message || "Passkey sign-in failed. Use your email and password instead.");
     } finally {
       setLoading(false);
     }
@@ -109,6 +133,16 @@ export default function Login() {
           <span className="bg-card px-3 text-muted-foreground">or</span>
         </div>
       </div>
+
+      {supportsPasskey && !mfaChallenge && (
+        <div className="mb-5">
+          <Button type="button" variant="outline" className="h-12 w-full font-medium" onClick={handlePasskey} disabled={loading}>
+            {loading ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Fingerprint className="mr-2 h-4 w-4" />}
+            Continue with a passkey
+          </Button>
+          <p className="mt-2 text-center text-xs text-muted-foreground">Use your device’s Face ID, fingerprint, or passcode.</p>
+        </div>
+      )}
 
       {error && (
         <div className="mb-4 p-3 rounded-lg bg-destructive/10 text-destructive text-sm">

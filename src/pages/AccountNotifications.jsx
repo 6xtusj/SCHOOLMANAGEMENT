@@ -8,7 +8,7 @@ export default function AccountNotifications() {
 
   return (
     <AppShell role={user?.role || 'student'}>
-      <PageHeader title="Notification settings" description="Choose which school activity emails you receive." />
+      <PageHeader title="Notification settings" description="Choose which school activity alerts arrive by push or email." />
       <NotificationsSection />
     </AppShell>
   );
