@@ -8,6 +8,7 @@ import { Label } from '@/components/ui/label';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { items } from '@/lib/school';
 import { refreshSchoolSettings } from '@/lib/schoolSettings';
+import SettingsSection from '@/components/SettingsSection';
 import { Check, Loader2 } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import PublicSiteEditor from '@/components/admin/PublicSiteEditor';
@@ -332,9 +333,7 @@ export default function AdminSettings() {
 
       <div className="surface mb-5 flex flex-wrap items-center justify-between gap-3 p-4"><div><h3 className="text-sm font-semibold">Additional school workflows</h3><p className="text-xs text-muted-foreground">Manage promotion history and other school-wide workflows.</p></div><div className="flex flex-wrap gap-2"><Button variant="outline" asChild><Link to="/admin/handover">Admin handover</Link></Button><Button asChild><Link to="/admin/workflows">Open workflow desk</Link></Button></div></div>
       <div className="grid gap-5 lg:grid-cols-2">
-        <div className="surface p-5">
-          <h3 className="font-heading text-sm font-semibold">School identity</h3>
-          <div className="mt-4 space-y-3">
+        <SettingsSection title="School identity" className="p-5" contentClassName="mt-4 space-y-3">
             <Field label="School name"><Input value={form.school_name || ''} onChange={set('school_name')} /></Field>
             <div className="grid gap-3 sm:grid-cols-2">
               <Field label="School initials (used in admission numbers)"><Input value={form.school_initials || ''} onChange={(e) => setForm((current) => ({ ...current, school_initials: e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8) }))} placeholder="e.g. ABC" /></Field>
@@ -348,13 +347,10 @@ export default function AdminSettings() {
               <Field label="Phone"><Input value={form.phone || ''} onChange={set('phone')} /></Field>
               <Field label="Email"><Input value={form.email || ''} onChange={set('email')} /></Field>
             </div>
-          </div>
-        </div>
+        </SettingsSection>
 
-        <div className="surface mt-5 p-5">
-          <h3 className="font-heading text-sm font-semibold">Boarding school setup</h3>
-          <p className="mt-1 text-xs text-muted-foreground">Choose the school model. Boarding tools and boarder-specific fees are enabled only when boarding is offered.</p>
-          <div className="mt-3 max-w-md">
+        <SettingsSection title="Boarding school setup" description="Choose the school model. Boarding tools and boarder-specific fees are enabled only when boarding is offered." className="mt-5 p-5" contentClassName="mt-3 space-y-3">
+          <div className="max-w-md">
             <Field label="School attendance model">
               <Select value={form.boarding_mode || 'day_only'} onValueChange={set('boarding_mode')}>
                 <SelectTrigger><SelectValue /></SelectTrigger>
@@ -370,14 +366,12 @@ export default function AdminSettings() {
           <Button type="button" className="mt-3" onClick={save} disabled={saving || !loaded}>
             {saving && <Loader2 className="mr-2 h-4 w-4 animate-spin" />} Save boarding setup
           </Button>
-        </div>
+        </SettingsSection>
 
         <div className="space-y-5">
           <AcademicPeriodManager onCurrentPeriodChanged={refreshActivePeriod} />
-          <div className="surface p-5">
-          <h3 className="mt-6 font-heading text-sm font-semibold">Score weights</h3>
-          <p className="mt-1 text-xs text-muted-foreground">These weights define the columns on every result sheet and report card.</p>
-          <div className="mt-3 grid grid-cols-2 gap-3">
+          <SettingsSection title="Score weights" description="These weights define the columns on every result sheet and report card." className="p-5" contentClassName="mt-3">
+          <div className="grid grid-cols-2 gap-3">
             <Field label="Continuous assessment"><Input type="number" value={form.ca_weight} onChange={set('ca_weight')} /></Field>
             <Field label="Assignments"><Input type="number" value={form.assignment_weight} onChange={set('assignment_weight')} /></Field>
             <Field label="Tests"><Input type="number" value={form.test_weight} onChange={set('test_weight')} /></Field>
@@ -385,18 +379,16 @@ export default function AdminSettings() {
             <Field label="Pass mark"><Input type="number" value={form.pass_mark} onChange={set('pass_mark')} /></Field>
           </div>
           <p className={`mt-2 text-xs ${total === 100 ? 'text-success' : 'text-warning'}`}>Weight total: {total} / 100</p>
-          </div>
+          </SettingsSection>
         </div>
       </div>
 
-      <div className="surface mt-5 p-5">
+      <div className="mt-5">
         <PublicSiteEditor />
       </div>
 
-      <div className="surface mt-5 p-5">
-        <h3 className="font-heading text-sm font-semibold">School email (optional)</h3>
-        <p className="mt-1 text-xs text-muted-foreground">Configure your public portal address and email provider. Render Free blocks outbound SMTP, so choose Brevo, Resend, or Gmail API there. In production, use your public HTTPS domain.</p>
-        <div className="mt-4 grid gap-3 md:grid-cols-2">
+      <SettingsSection title="School email (optional)" description="Configure your public portal address and email provider. Render Free blocks outbound SMTP, so choose Brevo, Resend, or Gmail API there. In production, use your public HTTPS domain." className="mt-5 p-5" contentClassName="mt-4 space-y-3">
+        <div className="grid gap-3 md:grid-cols-2">
           <Field label="Public application URL"><Input type="url" value={form.public_base_url || ''} onChange={set('public_base_url')} placeholder="https://school.example.com" /></Field>
           <Field label="Email provider">
             <Select value={emailSettings.provider} onValueChange={setEmailField('provider')}>
@@ -477,13 +469,11 @@ export default function AdminSettings() {
             {emailDeliveries.length > 0 && <div className="flex flex-wrap items-center justify-between gap-2 pt-2"><p className="text-xs text-muted-foreground">Showing {emailDeliveries.length} recent email records. Older history is kept.</p>{emailHistoryHasMore && <Button type="button" size="sm" variant="outline" disabled={emailHistoryLoading} onClick={() => loadEmailDeliveries(emailDeliveries.length, true).catch((error) => setEmailLogsError(error.message || 'Could not load more email history.'))}>{emailHistoryLoading && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}View more history</Button>}</div>}
           </div>
         </div>
-      </div>
+      </SettingsSection>
 
-      <div className="surface mt-5 p-5">
-        <h3 className="font-heading text-sm font-semibold">Monthly salary requests</h3>
-        <p className="mt-1 text-xs text-muted-foreground">Bursary salary-payment requests are accepted only on this day of each month.</p>
+      <SettingsSection title="Monthly salary requests" description="Bursary salary-payment requests are accepted only on this day of each month." className="mt-5 p-5" contentClassName="mt-3">
         <Field label="Request day of month"><Input type="number" min="1" max="28" value={form.salary_payment_day ?? 25} onChange={set('salary_payment_day')} /></Field>
-      </div>
+      </SettingsSection>
 
       <div className="mt-5 flex items-center gap-3">
         <Button onClick={save} disabled={saving || logoUploading || !loaded}>

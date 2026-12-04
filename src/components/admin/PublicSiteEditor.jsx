@@ -3,6 +3,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
+import SettingsSection from '@/components/SettingsSection';
 
 const blank = { headline: '', tagline: '', about: '', admissions_open: false, admission_date: '', admission_time: '', admission_venue: '', admissions_available: false, admission_message: '', admission_instructions: '', hero_image: '', gallery: [] };
 
@@ -57,8 +58,7 @@ export default function PublicSiteEditor() {
     finally { setSaving(false); }
   };
 
-  return <section className="surface space-y-4 p-5">
-    <div><h2 className="font-heading text-lg font-semibold">Public school homepage</h2><p className="mt-1 text-sm text-muted-foreground">Edit the information families see before logging in. School identity and contacts come from the School Settings above.</p></div>
+  return <SettingsSection title="Public school homepage" description="Edit the information families see before logging in. School identity and contacts come from the School Settings above." className="p-5" contentClassName="mt-4 space-y-4">
     {loading ? <p className="text-sm text-muted-foreground">Loading website content…</p> : <>
       <Field label="Main headline"><Input maxLength={140} value={form.headline} onChange={(e) => set('headline', e.target.value)} /></Field>
       <Field label="Short introduction"><Input maxLength={280} value={form.tagline} onChange={(e) => set('tagline', e.target.value)} /></Field>
@@ -83,7 +83,7 @@ export default function PublicSiteEditor() {
       {message && <p role="status" className="text-sm text-success">{message}</p>}
       {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
     </>}
-  </section>;
+  </SettingsSection>;
 }
 
 function Field({ label, children }) {

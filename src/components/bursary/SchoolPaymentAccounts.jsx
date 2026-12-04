@@ -3,7 +3,8 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Badge } from '@/components/ui/badge';
-import { Loader2, Plus, Landmark } from 'lucide-react';
+import { Loader2, Plus } from 'lucide-react';
+import SettingsSection from '@/components/SettingsSection';
 
 async function api(path, options = {}) {
   const response = await fetch(path, { credentials: 'include', ...options, headers: { ...(options.body ? { 'Content-Type': 'application/json' } : {}), ...(options.headers || {}) } });
@@ -33,8 +34,7 @@ export default function SchoolPaymentAccounts() {
     finally { setBusy(false); }
   };
   return <div className="space-y-4">
-    <section className="surface space-y-3 p-4">
-      <div className="flex items-center gap-2"><Landmark className="h-4 w-4 text-primary"/><div><h3 className="text-sm font-semibold">Add school payment account</h3><p className="text-xs text-muted-foreground">New or changed bank details remain pending until the Principal approves them.</p></div></div>
+    <SettingsSection title="Add school payment account" description="New or changed bank details remain pending until the Principal approves them." className="p-4" contentClassName="mt-3 space-y-3">
       <div className="grid gap-3 sm:grid-cols-2">
         <div className="space-y-1"><Label>Bank name</Label><Input value={form.bank_name} onChange={e => set('bank_name', e.target.value)} placeholder="e.g. Access Bank"/></div>
         <div className="space-y-1"><Label>Account name</Label><Input value={form.account_name} onChange={e => set('account_name', e.target.value)} placeholder="Registered school account name"/></div>
@@ -44,7 +44,7 @@ export default function SchoolPaymentAccounts() {
       </div>
       <Button size="sm" onClick={submit} disabled={busy || !form.bank_name.trim() || !form.account_name.trim() || form.account_number.length !== 10}>{busy ? <Loader2 className="mr-2 h-4 w-4 animate-spin"/> : <Plus className="mr-2 h-4 w-4"/>}Submit account for approval</Button>
       {message && <p role="status" className="text-xs text-success">{message}</p>}{error && <p role="alert" className="text-xs text-destructive">{error}</p>}
-    </section>
-    <section className="surface space-y-2 p-4"><h3 className="text-sm font-semibold">School payment accounts</h3>{loading ? <p className="text-xs text-muted-foreground">Loading accounts…</p> : rows.length ? rows.map(row => <div key={row.id} className="flex flex-wrap items-center justify-between gap-3 border-t py-3"><div><p className="text-sm font-medium">{row.bank_name} · {row.account_name}</p><p className="text-xs text-muted-foreground">{row.account_number} · {row.purpose.replaceAll('_', ' ')} · Submitted {row.submitted_at?.slice(0, 10)}</p>{row.instructions && <p className="text-xs text-muted-foreground">{row.instructions}</p>}</div><Badge variant={row.status === 'active' ? 'default' : row.status === 'rejected' ? 'destructive' : 'secondary'}>{row.status}</Badge></div>) : <p className="text-xs text-muted-foreground">No school payment accounts have been added.</p>}</section>
+    </SettingsSection>
+    <SettingsSection title="School payment accounts" className="p-4" contentClassName="mt-3 space-y-2">{loading ? <p className="text-xs text-muted-foreground">Loading accounts…</p> : rows.length ? rows.map(row => <div key={row.id} className="flex flex-wrap items-center justify-between gap-3 border-t py-3"><div><p className="text-sm font-medium">{row.bank_name} · {row.account_name}</p><p className="text-xs text-muted-foreground">{row.account_number} · {row.purpose.replaceAll('_', ' ')} · Submitted {row.submitted_at?.slice(0, 10)}</p>{row.instructions && <p className="text-xs text-muted-foreground">{row.instructions}</p>}</div><Badge variant={row.status === 'active' ? 'default' : row.status === 'rejected' ? 'destructive' : 'secondary'}>{row.status}</Badge></div>) : <p className="text-xs text-muted-foreground">No school payment accounts have been added.</p>}</SettingsSection>
   </div>;
 }

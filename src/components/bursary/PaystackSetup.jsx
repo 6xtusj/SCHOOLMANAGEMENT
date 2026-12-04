@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { base44 } from '@/api/base44Client';
 import { Loader2 } from 'lucide-react';
+import SettingsSection from '@/components/SettingsSection';
 
 export default function PaystackSetup() {
   const [config, setConfig] = useState({ configured: false, mode: null, updated_at: null });
@@ -61,14 +62,12 @@ export default function PaystackSetup() {
   };
 
   return (
-    <section className="surface max-w-2xl space-y-4 p-5">
-      <div>
-        <h2 className="font-heading text-sm font-semibold">Set up Paystack</h2>
-        <p className="mt-1 text-xs text-muted-foreground">
-          Only Bursary can configure the secret key. It is encrypted on the server and is never sent back to parent or student portals.
-          Start with a Paystack test key before enabling live charges.
-        </p>
-      </div>
+    <SettingsSection
+      title="Set up Paystack"
+      description="Only Bursary can configure the secret key. It is encrypted on the server and is never sent back to parent or student portals. Start with a Paystack test key before enabling live charges."
+      className="max-w-2xl p-5"
+      contentClassName="mt-4 space-y-4"
+    >
       <div className="flex flex-wrap items-center gap-2">
         <span className="text-sm">Online payments:</span>
         {loading ? <span className="rounded-full bg-muted px-2 py-1 text-xs">Checking…</span> : config.configured
@@ -99,6 +98,6 @@ export default function PaystackSetup() {
       </form>
       {message && <p role="status" className="text-sm text-success">{message}</p>}
       {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
-    </section>
+    </SettingsSection>
   );
 }

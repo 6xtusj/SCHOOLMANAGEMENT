@@ -3,6 +3,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
+import SettingsSection from '@/components/SettingsSection';
 import { LEVELS, TRACKS, naira } from '@/lib/school';
 import { Plus, Trash2 } from 'lucide-react';
 
@@ -70,7 +71,7 @@ export default function FeeSchedule({ fees, archivedFees = [], session, term, bo
 
   return (
     <div className="space-y-4">
-      <div className="surface flex flex-wrap items-end gap-3 p-4">
+      <SettingsSection title="Create fee proposal" description="Submit new or changed fee items for Principal approval." className="p-4" contentClassName="mt-3 flex flex-wrap items-end gap-3">
         <div className="space-y-1.5">
           <Label className="text-[11px] uppercase tracking-wide text-muted-foreground">Fee name</Label>
           <Input value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} placeholder="Tuition" className="w-44" />
@@ -107,10 +108,10 @@ export default function FeeSchedule({ fees, archivedFees = [], session, term, bo
           {saving ? <span className="h-4 w-4 animate-spin rounded-full border-2 border-current border-r-transparent" /> : <Plus className="h-4 w-4" />}
           {saving ? 'Submitting…' : 'Submit fee for approval'}
         </Button>
-      </div>
-      {message && <p className="text-sm" role="status">{message}</p>}
+        {message && <p className="w-full text-sm" role="status">{message}</p>}
+      </SettingsSection>
 
-      <div className="surface overflow-hidden">
+      <SettingsSection title="Current fee schedules" className="overflow-hidden p-4" contentClassName="mt-3">
         <div className="overflow-x-auto">
           <table className="w-full text-sm">
             <thead>
@@ -140,8 +141,8 @@ export default function FeeSchedule({ fees, archivedFees = [], session, term, bo
             </tbody>
           </table>
         </div>
-      </div>
-      {archivedFees.length > 0 && <section className="surface space-y-2 p-4"><h3 className="font-semibold">Archived fee schedules (historical)</h3><div className="overflow-x-auto"><table className="w-full text-sm"><thead><tr className="border-b text-xs text-muted-foreground"><th className="p-2 text-left">Fee</th><th className="p-2 text-left">Session / term</th><th className="p-2 text-right">Amount</th><th className="p-2 text-left">Archived</th></tr></thead><tbody>{archivedFees.map((fee) => <tr key={fee.id} className="border-b last:border-0"><td className="p-2">{fee.name}</td><td className="p-2">{fee.session} · {fee.term}</td><td className="p-2 text-right">{naira(fee.amount)}</td><td className="p-2 text-xs text-muted-foreground">{fee.archived_at || '—'}</td></tr>)}</tbody></table></div></section>}
+      </SettingsSection>
+      {archivedFees.length > 0 && <SettingsSection title="Archived fee schedules (historical)" className="p-4" contentClassName="mt-3 overflow-x-auto"><table className="w-full text-sm"><thead><tr className="border-b text-xs text-muted-foreground"><th className="p-2 text-left">Fee</th><th className="p-2 text-left">Session / term</th><th className="p-2 text-right">Amount</th><th className="p-2 text-left">Archived</th></tr></thead><tbody>{archivedFees.map((fee) => <tr key={fee.id} className="border-b last:border-0"><td className="p-2">{fee.name}</td><td className="p-2">{fee.session} · {fee.term}</td><td className="p-2 text-right">{naira(fee.amount)}</td><td className="p-2 text-xs text-muted-foreground">{fee.archived_at || '—'}</td></tr>)}</tbody></table></SettingsSection>}
     </div>
   );
 }

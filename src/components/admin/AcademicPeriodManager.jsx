@@ -3,6 +3,7 @@ import { base44 } from '@/api/base44Client';
 import { TERMS } from '@/lib/school';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
+import SettingsSection from '@/components/SettingsSection';
 
 const blankSession = { name: '', starts_on: '', ends_on: '' };
 const blankTerm = {
@@ -192,13 +193,12 @@ export default function AcademicPeriodManager({ onCurrentPeriodChanged }) {
   };
 
   return (
-    <section className="surface space-y-5 p-5">
-      <div>
-        <h3 className="font-heading text-sm font-semibold">Academic sessions and terms</h3>
-        <p className="mt-1 text-xs text-muted-foreground">
-          Set the academic-year dates and the three Nigerian school terms. The active term becomes the school-wide period for results, fees, dashboards, and report cards.
-        </p>
-      </div>
+    <SettingsSection
+      title="Academic sessions and terms"
+      description="Set the academic-year dates and the three Nigerian school terms. The active term becomes the school-wide period for results, fees, dashboards, and report cards."
+      className="p-5"
+      contentClassName="space-y-5 mt-4"
+    >
       {currentPeriod
         ? <p className="rounded-md border border-primary/30 bg-primary/5 p-3 text-sm" role="status">
           <strong>Current:</strong> {currentPeriod.session.name} · {formatTermName(currentPeriod.term.name)} · {currentPeriod.term.status || 'open'}
@@ -288,6 +288,6 @@ export default function AcademicPeriodManager({ onCurrentPeriodChanged }) {
               </article>
             ))}
       </div>
-    </section>
+    </SettingsSection>
   );
 }

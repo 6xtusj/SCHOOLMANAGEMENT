@@ -1,11 +1,12 @@
 import { useEffect, useState } from 'react';
 import { base44 } from '@/api/base44Client';
+import SettingsSection from '@/components/SettingsSection';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Image } from '@/components/ui/image';
-import { Fingerprint, KeyRound, Loader2, Upload, UserCircle2, Mail, ShieldCheck, IdCard, Printer, Trash2 } from 'lucide-react';
+import { KeyRound, Loader2, Upload, UserCircle2, ShieldCheck, IdCard, Printer, Trash2 } from 'lucide-react';
 import { registerPasskey } from '@/lib/passkeys';
 
 // Shared by all portal roles. Email changes are verified independently by OTP.
@@ -136,16 +137,15 @@ export default function ProfileSection({ student, settings, profile, user, staff
 
   return (
     <div className="grid gap-5 lg:grid-cols-[220px_1fr]">
-      <div className="surface h-fit p-5 text-center">
+      <SettingsSection title="Profile photo" className="h-fit p-5 text-center" contentClassName="mt-4">
         <div className="mx-auto h-28 w-28 overflow-hidden rounded-full border border-border bg-muted">
           {form.photo_url ? <Image src={form.photo_url} alt={form.full_name} className="h-full w-full" fittingType="fill" /> : <div className="flex h-full w-full items-center justify-center text-muted-foreground"><UserCircle2 className="h-10 w-10" /></div>}
         </div>
         <label className="mt-3 inline-block"><input type="file" accept="image/*" className="hidden" onChange={upload} disabled={uploading} /><Button asChild variant="outline" size="sm" className="gap-2" disabled={uploading}><span>{uploading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Upload className="h-3.5 w-3.5" />} Change photo</span></Button></label>
         <p className="mt-2 text-[11px] text-muted-foreground">JPG or PNG, square works best.</p>
-      </div>
+      </SettingsSection>
       <div className="space-y-4">
-        <section className="surface space-y-4 p-5">
-          <h2 className="text-sm font-semibold">Personal details</h2>
+        <SettingsSection title="Personal details" className="p-5" contentClassName="mt-4 space-y-4">
           <div className="grid gap-3 sm:grid-cols-2">
             <Field label={isStudent ? 'Full name' : 'Your name'} value={form.full_name} onChange={(v) => set('full_name', v)} />
             <Field label="Phone number" value={form.phone} onChange={(v) => set('phone', v)} placeholder="0803 000 0000" />
@@ -180,9 +180,8 @@ export default function ProfileSection({ student, settings, profile, user, staff
           </section>}
           {isStudent && (promotionHistory.length > 0 || transferHistory.length > 0) && <section className="space-y-2 border-t pt-4"><h3 className="text-sm font-semibold">Class history</h3>{promotionHistory.map((record) => <div key={`promotion-${record.id}`} className="rounded-md bg-muted/40 p-2 text-xs"><p><span className="font-medium">Promotion:</span> {record.from_class || 'New admission'} → {record.to_class}</p><p className="text-muted-foreground">{record.session_id} · {record.promotion_date}</p></div>)}{transferHistory.map((record) => <div key={`transfer-${record.id}`} className="rounded-md bg-muted/40 p-2 text-xs"><p><span className="font-medium">Transfer:</span> {record.from_class || 'Previous class'} → {record.to_class}</p><p className="text-muted-foreground">{record.transfer_date}{record.reason ? ` · ${record.reason}` : ''}</p></div>)}</section>}
           <div className="flex items-center gap-3"><Button onClick={save} disabled={saving}>{saving && <Loader2 className="mr-2 h-4 w-4 animate-spin" />} Save changes</Button>{saved && <span className="text-xs text-success">Profile updated</span>}</div>
-        </section>
-        <section className="surface space-y-3 p-5">
-          <div className="flex items-center gap-2"><Fingerprint className="h-4 w-4 text-primary" /><h2 className="text-sm font-semibold">Passkey sign-in</h2></div>
+        </SettingsSection>
+        <SettingsSection title="Passkey sign-in" className="p-5" contentClassName="mt-4 space-y-3">
           <p className="text-xs text-muted-foreground">Add a passkey on this device to sign in with Face ID, fingerprint, or your device passcode. Your biometric data and device passcode stay on your device. Password sign-in remains available; privileged staff still verify their email at sign-in.</p>
           {!supportsPasskey && <p className="rounded-md bg-warning/10 p-3 text-xs text-warning">Passkeys require a supported browser on HTTPS (localhost is supported for development).</p>}
           {passkeyLoading ? <p className="text-xs text-muted-foreground">Loading your registered passkeys…</p> : passkeys.length > 0 ? (
@@ -200,16 +199,15 @@ export default function ProfileSection({ student, settings, profile, user, staff
           </Button>
           {passkeyMessage && <p role="status" className="text-xs text-success">{passkeyMessage}</p>}
           {passkeyError && <p role="alert" className="text-xs text-destructive">{passkeyError}</p>}
-        </section>
-        <section className="surface space-y-3 p-5">
-          <div className="flex items-center gap-2"><Mail className="h-4 w-4 text-primary" /><h2 className="text-sm font-semibold">Login email address</h2></div>
+        </SettingsSection>
+        <SettingsSection title="Login email address" className="p-5" contentClassName="mt-4 space-y-3">
           <p className="text-xs text-muted-foreground">Current email: <strong className="text-foreground">{user?.email || 'Unavailable'}</strong>. Changing it requires your current password and a verification code sent to the new address.</p>
           <div className="grid gap-3 sm:grid-cols-2"><Field label="New email address" value={newEmail} onChange={(value) => { setNewEmail(value); setRequestId(''); setCode(''); setEmailMessage(''); setEmailError(''); }} type="email" /><Field label="Current password" value={password} onChange={setPassword} type="password" /></div>
           <Button type="button" variant="outline" size="sm" onClick={requestEmailChange} disabled={emailBusy || !newEmail.trim() || !password}>{emailBusy && <Loader2 className="mr-2 h-4 w-4 animate-spin" />} Send verification code</Button>
           {requestId && <div className="flex flex-wrap items-end gap-2"><div className="min-w-[180px] flex-1"><Field label="Verification code" value={code} onChange={setCode} placeholder="6-digit code" /></div><Button type="button" size="sm" onClick={verifyEmailChange} disabled={emailBusy || code.trim().length < 6}><ShieldCheck className="mr-2 h-4 w-4" /> Verify and change email</Button></div>}
           {emailMessage && <p role="status" className="text-xs text-success">{emailMessage}</p>}{emailError && <p role="alert" className="text-xs text-destructive">{emailError}</p>}
-        </section>
-        {canManageBankDetails && <section className="surface space-y-3 p-5"><div><h2 className="text-sm font-semibold">My payment details</h2><p className="text-xs text-muted-foreground">You can correct or change your salary bank details here. Changes are encrypted and sent to the Bursary for review; your current approved details remain in use until the Bursary approves the update.</p></div>{bankDetails.pending_change && <p className="rounded-md bg-warning/10 p-3 text-xs text-warning">A bank-detail change is waiting for Bursary review. You will be notified when it is approved or rejected.</p>}<div className="grid gap-3 sm:grid-cols-2"><Field label="Bank name" value={bankDetails.bank_name} onChange={v => setBankDetails(x => ({ ...x, bank_name: v }))} placeholder="Bank name" disabled={!!bankDetails.pending_change}/><Field label="Account name" value={bankDetails.account_name} onChange={v => setBankDetails(x => ({ ...x, account_name: v }))} placeholder="Name on bank account" disabled={!!bankDetails.pending_change}/><Field label="10-digit account number" value={bankDetails.account_number} onChange={v => setBankDetails(x => ({ ...x, account_number: v.replace(/\D/g, '').slice(0, 10) }))} placeholder="0123456789" disabled={!!bankDetails.pending_change}/></div><Button size="sm" variant="outline" onClick={saveBankDetails} disabled={bankBusy || !!bankDetails.pending_change || !bankDetails.bank_name.trim() || !bankDetails.account_name.trim() || !/^\d{10}$/.test(bankDetails.account_number)}>{bankBusy && <Loader2 className="mr-2 h-4 w-4 animate-spin"/>}{bankDetails.pending_change ? 'Awaiting Bursary review' : 'Submit bank-detail change'}</Button>{bankMessage && <p role="status" className="text-xs text-success">{bankMessage}</p>}{bankError && <p role="alert" className="text-xs text-destructive">{bankError}</p>}</section>}
+        </SettingsSection>
+        {canManageBankDetails && <SettingsSection title="My payment details" description="You can correct or change your salary bank details here. Changes are encrypted and sent to the Bursary for review; your current approved details remain in use until the Bursary approves the update." className="p-5" contentClassName="mt-4 space-y-3">{bankDetails.pending_change && <p className="rounded-md bg-warning/10 p-3 text-xs text-warning">A bank-detail change is waiting for Bursary review. You will be notified when it is approved or rejected.</p>}<div className="grid gap-3 sm:grid-cols-2"><Field label="Bank name" value={bankDetails.bank_name} onChange={v => setBankDetails(x => ({ ...x, bank_name: v }))} placeholder="Bank name" disabled={!!bankDetails.pending_change}/><Field label="Account name" value={bankDetails.account_name} onChange={v => setBankDetails(x => ({ ...x, account_name: v }))} placeholder="Name on bank account" disabled={!!bankDetails.pending_change}/><Field label="10-digit account number" value={bankDetails.account_number} onChange={v => setBankDetails(x => ({ ...x, account_number: v.replace(/\D/g, '').slice(0, 10) }))} placeholder="0123456789" disabled={!!bankDetails.pending_change}/></div><Button size="sm" variant="outline" onClick={saveBankDetails} disabled={bankBusy || !!bankDetails.pending_change || !bankDetails.bank_name.trim() || !bankDetails.account_name.trim() || !/^\d{10}$/.test(bankDetails.account_number)}>{bankBusy && <Loader2 className="mr-2 h-4 w-4 animate-spin"/>}{bankDetails.pending_change ? 'Awaiting Bursary review' : 'Submit bank-detail change'}</Button>{bankMessage && <p role="status" className="text-xs text-success">{bankMessage}</p>}{bankError && <p role="alert" className="text-xs text-destructive">{bankError}</p>}</SettingsSection>}
       </div>
     </div>
   );

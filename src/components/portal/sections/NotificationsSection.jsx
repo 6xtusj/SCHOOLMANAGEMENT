@@ -3,6 +3,7 @@ import { BellRing, Loader2 } from 'lucide-react';
 import { base44 } from '@/api/base44Client';
 import { Button } from '@/components/ui/button';
 import { Switch } from '@/components/ui/switch';
+import SettingsSection from '@/components/SettingsSection';
 
 const CATEGORIES = [
   ['finance', 'Finance', 'Fee receipt decisions, recorded payments, and staff salary notices'],
@@ -151,12 +152,8 @@ export default function NotificationsSection() {
     && 'Notification' in window;
 
   return (
-    <div className="surface max-w-2xl space-y-5 p-5">
-      <section className="space-y-4">
-        <div>
-          <h2 className="font-heading text-sm font-semibold">Push notification settings</h2>
-          <p className="mt-1 text-xs text-muted-foreground">Enable this device, then choose which school portal updates can send alerts. Notification previews use generic wording to help protect private student information on lock screens.</p>
-        </div>
+    <div className="max-w-2xl space-y-5">
+      <SettingsSection title="Push notification settings" description="Enable this device, then choose which school portal updates can send alerts. Notification previews use generic wording to help protect private student information on lock screens." className="p-5" contentClassName="mt-4 space-y-4">
         {!pushConfigured && <p role="status" className="rounded-md bg-warning/10 p-3 text-xs text-warning">Push delivery is not configured on this server. An administrator must add the VAPID keys before browser alerts can be enabled.</p>}
         {!pushSupported && <p role="status" className="rounded-md bg-warning/10 p-3 text-xs text-warning">Push notifications require a supported browser and a secure HTTPS connection. On iPhone or iPad, add the app to the Home Screen first.</p>}
         {pushSupported && (pushConfigured || pushSubscribed) && (
@@ -194,13 +191,9 @@ export default function NotificationsSection() {
             </div>
           ))}
         </div>
-      </section>
+      </SettingsSection>
 
-      <section className="space-y-4 border-t border-border/60 pt-5">
-        <div>
-          <h2 className="font-heading text-sm font-semibold">Email notification settings</h2>
-          <p className="mt-1 text-xs text-muted-foreground">Choose which portal activity updates should be sent to your account email. In-app alerts remain available in the notification bell even when email is switched off.</p>
-        </div>
+      <SettingsSection title="Email notification settings" description="Choose which portal activity updates should be sent to your account email. In-app alerts remain available in the notification bell even when email is switched off." className="p-5" contentClassName="mt-4 space-y-4">
         {!emailConfigured && <p role="status" className="rounded-md bg-warning/10 p-3 text-xs text-warning">The school email service is not currently available or its saved settings need attention. In-app notifications will still appear in the bell at the top of the portal.</p>}
         <div className="flex items-center justify-between gap-4 rounded-lg border border-border/60 p-3">
           <div>
@@ -228,7 +221,7 @@ export default function NotificationsSection() {
           ))}
         </div>
         {!emailConfigured && <p className="rounded-md bg-warning/10 p-3 text-xs text-warning">Email delivery is not configured on this server. Choose a provider in Admin → School Settings to send emails.</p>}
-      </section>
+      </SettingsSection>
       {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
       <div className="flex items-center gap-3">
         <Button onClick={save} disabled={saving}>
