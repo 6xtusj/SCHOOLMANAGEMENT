@@ -215,6 +215,27 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(len(listed.get_json()), 1)
         self.assertEqual(listed.get_json()[0]['staff_id'], 'staff-1')
 
+    def test_staff_check_in_records_individual_timestamp_and_prevents_duplicate(self):
+        self.login()
+        checked_in = self.client.post('/api/workflows/staff-attendance/check-in', json={
+            'staff_id': 'staff-check-in',
+            'staff_name': 'Checked In Staff',
+            'attendance_date': '2026-12-14',
+        })
+        self.assertEqual(checked_in.status_code, 201, checked_in.get_json())
+        first = checked_in.get_json()
+        self.assertEqual(first['status'], 'Present')
+        self.assertTrue(first['arrival_time'])
+
+        repeated = self.client.post('/api/workflows/staff-attendance/check-in', json={
+            'staff_id': 'staff-check-in',
+            'staff_name': 'Checked In Staff',
+            'attendance_date': '2026-12-14',
+        })
+        self.assertEqual(repeated.status_code, 200, repeated.get_json())
+        self.assertTrue(repeated.get_json()['already_checked_in'])
+        self.assertEqual(repeated.get_json()['arrival_time'], first['arrival_time'])
+
     def test_emergency_handover_transfers_primary_owner_without_demoting_other_admins(self):
         principal_id = None
         with app.db() as conn:
@@ -1625,6 +1646,28 @@ class WorkflowTests(unittest.TestCase):
             self.assertIsNone(app.validate_public_base_url('https://school.test'))
             self.assertIn('HTTPS', app.validate_public_base_url('http://school.test'))
             self.assertIsNotNone(app.validate_public_base_url('https://school.test/portal'))
+
+    def test_external_results_url_validation(self):
+        self.assertIsNone(app.validate_external_results_url(''))
+        self.assertIsNone(app.validate_external_results_url('https://results.example.com/check'))
+        self.assertIsNone(app.validate_external_results_url('http://results.example.com/check?session=2026'))
+        self.assertIsNotNone(app.validate_external_results_url('ftp://results.example.com/check'))
+        self.assertIsNotNone(app.validate_external_results_url('https://results.example.com/check#student'))
+
+    def test_tutoring_settings_validation(self):
+        self.assertIsNone(app.validate_entity('SchoolSettings', {
+            'tutoring_enabled': True,
+            'tutoring_default_commission_percent': 12.5,
+            'tutoring_min_lesson_fee': 1000,
+            'tutoring_max_lesson_fee': 5000,
+        }))
+        self.assertIn('commission', app.validate_entity('SchoolSettings', {
+            'tutoring_default_commission_percent': 101,
+        }))
+        self.assertIn('Minimum tutoring fee', app.validate_entity('SchoolSettings', {
+            'tutoring_min_lesson_fee': 6000,
+            'tutoring_max_lesson_fee': 5000,
+        }))
 
     def test_school_settings_saves_and_validates_public_application_url(self):
         with app.db() as conn:

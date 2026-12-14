@@ -11,8 +11,9 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Image } from '@/components/ui/image';
 import { UserCircle2, Loader2, Search, CalendarDays, Users } from 'lucide-react';
+import TutoringWorkspace from '@/components/portal/TutoringWorkspace';
 
-const labels = { students:'Students I manage', syllabi:'Syllabi', exams:'Exam schedules', calendar:'School calendar', notices:'School notices', profile:'Profile & settings' };
+const labels = { students:'Students I manage', syllabi:'Syllabi', exams:'Exam schedules', calendar:'School calendar', notices:'School notices', tutoring:'Tutoring Services', profile:'Profile & settings' };
 export default function TeacherWorkspace() {
   const { section='students' } = useParams();
   const { user } = usePortalUser();
@@ -40,6 +41,7 @@ export default function TeacherWorkspace() {
     {!loading&&section==='exams'&&<div className="surface divide-y p-4">{exams.length?exams.map((e,i)=><div key={e.id||i} className="py-3"><p className="text-sm font-medium">{e.title||e.subject_name||'Examination'}</p><p className="text-xs text-muted-foreground">{e.date||e.day||''} · {e.start_time||''} {e.end_time?`– ${e.end_time}`:''} · {e.class_arm_name||''}</p></div>):<EmptyState icon={CalendarDays} title="No exam schedule published" description="Exam dates and timetables for your assigned classes will appear here when published."/>}</div>}
     {!loading&&section==='calendar'&&<div className="surface divide-y p-4">{events.length?events.map(e=><div key={e.id} className="py-3"><p className="text-sm font-medium">{e.title}</p><p className="text-xs text-muted-foreground">{e.date}{e.end_date?` – ${e.end_date}`:''} · {e.type}</p>{e.description&&<p className="mt-1 text-sm">{e.description}</p>}</div>):<EmptyState icon={CalendarDays} title="No calendar events"/>}</div>}
     {!loading&&section==='notices'&&<div className="surface divide-y p-4">{notices.map(n=><div key={n.id} className="py-3"><p className="text-sm font-semibold">{n.title}</p><p className="mt-1 whitespace-pre-wrap text-sm text-muted-foreground">{n.body}</p><p className="mt-2 text-xs text-muted-foreground">{n.published_on||n.created_date?.slice(0,10)} · {n.audience||'all'}</p></div>)}</div>}
+    {!loading&&section==='tutoring'&&<TutoringWorkspace role="teacher" />}
     {!loading&&section==='profile'&&<ProfileSection profile={profile||{}} user={user} staffProfile={profile} onSaved={()=>{}}/>}
   </AppShell>;
 }

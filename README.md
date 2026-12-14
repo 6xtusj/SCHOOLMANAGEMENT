@@ -12,6 +12,8 @@ This repository contains a React/Vite school-management interface served by a Fl
 
 The backend enforces role permissions and validates sensitive writes. Only Bursary can propose fees or record student payments; the Principal approves fee and salary proposals. Admin finance is read-only oversight. Repeated pending fee submissions with the same payload reuse the existing request. Submitted bank-transfer receipts do not become ledger payments until Bursary approves them.
 
+**Tutoring marketplace:** Admin can enable tutoring, configure lesson fee limits and commission, and approve or suspend teacher tutors. Teachers apply and manage tutoring services; parents and students submit lesson requests; teachers accept, decline or revise quotations; accepted requests proceed to payment records and scheduled online/private lessons.
+
 ### Mobile app and installation
 
 The portal layout adapts to phone screens, including a collapsible navigation drawer, touch-sized controls and horizontally scrollable data tables. After deployment over HTTPS, users can install the portal from the **Install app** action in the portal menu; on iPhone/iPad, open the site in Safari and choose **Share → Add to Home Screen**. The app uses the manifest icons and theme colors for the installed app and its launch screen. The service worker caches only the static app shell and assets; signing in and loading school data still require a network connection.

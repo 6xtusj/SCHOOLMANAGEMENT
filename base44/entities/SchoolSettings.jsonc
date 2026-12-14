@@ -10,6 +10,41 @@
     "school_name": {
       "type": "string"
     },
+    "external_results_url": {
+      "type": "string"
+    },
+    "external_results_name": {
+      "type": "string"
+    },
+    "external_results_description": {
+      "type": "string"
+    },
+    "external_results_enabled": {
+      "type": "boolean",
+      "default": false
+    },
+    "tutoring_enabled": {
+      "type": "boolean",
+      "default": false
+    },
+    "tutoring_default_commission_percent": {
+      "type": "number",
+      "default": 10,
+      "minimum": 0,
+      "maximum": 100
+    },
+    "tutoring_min_lesson_fee": {
+      "type": "number",
+      "minimum": 0
+    },
+    "tutoring_max_lesson_fee": {
+      "type": "number",
+      "minimum": 0
+    },
+    "tutoring_transportation_enabled": {
+      "type": "boolean",
+      "default": true
+    },
     "school_initials": {
       "type": "string"
     },

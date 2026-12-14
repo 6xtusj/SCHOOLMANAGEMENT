@@ -6,6 +6,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
+import { Switch } from '@/components/ui/switch';
 import { items } from '@/lib/school';
 import { refreshSchoolSettings } from '@/lib/schoolSettings';
 import SettingsSection from '@/components/SettingsSection';
@@ -67,6 +68,15 @@ const blank = {
   public_base_url: '',
   ca_weight: 40, assignment_weight: 10, test_weight: 10, exam_weight: 40, pass_mark: 40,
   salary_payment_day: 25,
+  external_results_url: '',
+  external_results_name: '',
+  external_results_description: '',
+  external_results_enabled: false,
+  tutoring_enabled: false,
+  tutoring_default_commission_percent: 10,
+  tutoring_min_lesson_fee: 0,
+  tutoring_max_lesson_fee: 0,
+  tutoring_transportation_enabled: true,
 };
 
 export default function AdminSettings() {
@@ -147,7 +157,7 @@ export default function AdminSettings() {
 
   const set = (key) => (e) => {
     const value = e?.target ? e.target.value : e;
-    setForm((f) => ({ ...f, [key]: ['ca_weight', 'assignment_weight', 'test_weight', 'exam_weight', 'pass_mark', 'salary_payment_day'].includes(key) ? Number(value) || 0 : value }));
+    setForm((f) => ({ ...f, [key]: ['ca_weight', 'assignment_weight', 'test_weight', 'exam_weight', 'pass_mark', 'salary_payment_day', 'tutoring_default_commission_percent', 'tutoring_min_lesson_fee', 'tutoring_max_lesson_fee'].includes(key) ? Number(value) || 0 : value }));
     setSaved(false);
   };
 
@@ -211,6 +221,31 @@ export default function AdminSettings() {
         window.alert('Enter a public application origin such as https://school.example.com, with no path.');
         return;
       }
+    }
+    if (form.external_results_enabled || form.external_results_url) {
+      try {
+        const parsed = new URL(form.external_results_url);
+        if (!['http:', 'https:'].includes(parsed.protocol) || !parsed.hostname || parsed.username || parsed.password || parsed.hash) throw new Error();
+      } catch {
+        window.alert('Enter a valid external results website URL beginning with http:// or https://.');
+        return;
+      }
+    }
+    if (form.external_results_enabled && !String(form.external_results_name || '').trim()) {
+      window.alert('Enter a display name for the external results website.');
+      return;
+    }
+    if (Number(form.tutoring_default_commission_percent) < 0 || Number(form.tutoring_default_commission_percent) > 100) {
+      window.alert('Tutoring commission must be between 0% and 100%.');
+      return;
+    }
+    if (Number(form.tutoring_min_lesson_fee) < 0 || Number(form.tutoring_max_lesson_fee) < 0) {
+      window.alert('Tutoring lesson fees cannot be negative.');
+      return;
+    }
+    if (Number(form.tutoring_max_lesson_fee) > 0 && Number(form.tutoring_min_lesson_fee) > Number(form.tutoring_max_lesson_fee)) {
+      window.alert('Minimum tutoring fee cannot be greater than the maximum fee.');
+      return;
     }
     if (Number(form.salary_payment_day) < 1 || Number(form.salary_payment_day) > 28) { window.alert('Monthly salary request day must be between 1 and 28.'); return; }
     if (form.session_start_date && form.session_end_date && form.session_end_date < form.session_start_date) { window.alert('Session end date cannot be before the session start date.'); return; }
@@ -382,6 +417,91 @@ export default function AdminSettings() {
           </SettingsSection>
         </div>
       </div>
+
+      <SettingsSection
+        title="External results portal"
+        description="Offer a separate external examination or general-results website alongside the internal report-card system."
+        className="mt-5 p-5"
+        contentClassName="mt-4 space-y-3"
+      >
+        <div className="flex items-center justify-between rounded-md border p-3">
+          <div>
+            <p className="text-sm font-medium">Show external results button</p>
+            <p className="text-xs text-muted-foreground">The button appears in Student and Parent results pages only while enabled.</p>
+          </div>
+          <Switch
+            checked={Boolean(form.external_results_enabled)}
+            onCheckedChange={(checked) => setForm((current) => ({ ...current, external_results_enabled: checked }))}
+          />
+        </div>
+        <Field label="External website URL">
+          <Input
+            type="url"
+            value={form.external_results_url || ''}
+            onChange={set('external_results_url')}
+            placeholder="https://results.example.com/check"
+          />
+        </Field>
+        <Field label="Display name">
+          <Input
+            value={form.external_results_name || ''}
+            onChange={set('external_results_name')}
+            placeholder="External results portal"
+          />
+        </Field>
+        <Field label="Instructions (optional)">
+          <Input
+            value={form.external_results_description || ''}
+            onChange={set('external_results_description')}
+            placeholder="Use your examination number to check your results."
+          />
+        </Field>
+        <Button type="button" onClick={save} disabled={saving || !loaded}>
+          {saving && <Loader2 className="mr-2 h-4 w-4 animate-spin" />} Save external results portal
+        </Button>
+      </SettingsSection>
+
+      <SettingsSection
+        title="Tutoring marketplace"
+        description="Control optional teacher tutoring, quotation limits and the school commission."
+        className="mt-5 p-5"
+        contentClassName="mt-4 space-y-3"
+      >
+        <div className="flex items-center justify-between rounded-md border p-3">
+          <div>
+            <p className="text-sm font-medium">Enable tutoring marketplace</p>
+            <p className="text-xs text-muted-foreground">Approved tutors and tutoring requests become available to parents and students only while enabled.</p>
+          </div>
+          <Switch
+            checked={Boolean(form.tutoring_enabled)}
+            onCheckedChange={(checked) => setForm((current) => ({ ...current, tutoring_enabled: checked }))}
+          />
+        </div>
+        <div className="grid gap-3 sm:grid-cols-3">
+          <Field label="Default commission (%)">
+            <Input type="number" min="0" max="100" value={form.tutoring_default_commission_percent || 0} onChange={set('tutoring_default_commission_percent')} />
+          </Field>
+          <Field label="Minimum lesson fee">
+            <Input type="number" min="0" value={form.tutoring_min_lesson_fee || 0} onChange={set('tutoring_min_lesson_fee')} />
+          </Field>
+          <Field label="Maximum lesson fee">
+            <Input type="number" min="0" value={form.tutoring_max_lesson_fee || 0} onChange={set('tutoring_max_lesson_fee')} />
+          </Field>
+        </div>
+        <div className="flex items-center justify-between rounded-md border p-3">
+          <div>
+            <p className="text-sm font-medium">Allow transportation fees</p>
+            <p className="text-xs text-muted-foreground">Tutors may add a separately itemised transportation fee for private/home lessons.</p>
+          </div>
+          <Switch
+            checked={form.tutoring_transportation_enabled !== false}
+            onCheckedChange={(checked) => setForm((current) => ({ ...current, tutoring_transportation_enabled: checked }))}
+          />
+        </div>
+        <Button type="button" onClick={save} disabled={saving || !loaded}>
+          {saving && <Loader2 className="mr-2 h-4 w-4 animate-spin" />} Save tutoring marketplace
+        </Button>
+      </SettingsSection>
 
       <div className="mt-5">
         <PublicSiteEditor />

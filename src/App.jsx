@@ -52,6 +52,7 @@ const AdminBoarding = lazy(() => import('@/pages/AdminBoarding'));
 const BoardingPortal = lazy(() => import('@/pages/BoardingPortal'));
 const NursePortal = lazy(() => import('@/pages/NursePortal'));
 const AdminExternalExams = lazy(() => import('@/pages/AdminExternalExams'));
+const TutoringPage = lazy(() => import('@/pages/TutoringPage'));
 
 const AuthenticatedApp = () => {
   const { isLoadingAuth, isLoadingPublicSettings, authError, navigateToLogin } = useAuth();
@@ -97,6 +98,7 @@ const AuthenticatedApp = () => {
         <Route path="/admin/requests" element={<AdminRequests />} />
         <Route path="/account/profile" element={<AccountProfile />} />
         <Route path="/account/notifications" element={<AccountNotifications />} />
+        <Route path="/principal/tutoring" element={<TutoringPage role="principal" />} />
         <Route path="/principal/:section?" element={<PrincipalPortal />} />
         <Route path="/principal/receipt-approvals" element={<PrincipalReceiptApprovals />} />
         <Route path="/school-students/:id" element={<StudentRecordProfile />} />
@@ -115,6 +117,7 @@ const AuthenticatedApp = () => {
         <Route path="/admin/workflows" element={<AdminWorkflowDesk />} />
         <Route path="/admin/approvals" element={<AdminApprovals />} />
         <Route path="/admin/handover" element={<AdminHandoverPage />} />
+        <Route path="/admin/tutoring" element={<TutoringPage role="admin" />} />
         <Route path="/teacher" element={<TeacherDashboard />} />
         <Route path="/teacher/:section" element={<TeacherWorkspace />} />
         <Route path="/teacher/results" element={<TeacherResults />} />
@@ -123,6 +126,7 @@ const AuthenticatedApp = () => {
         <Route path="/student/:section?" element={<StudentPortal />} />
         <Route path="/parent/:section?" element={<ParentPortal />} />
         <Route path="/library/:tab?" element={<LibraryPortal />} />
+        <Route path="/bursary/tutoring" element={<TutoringPage role="bursar" />} />
         <Route path="/bursary/:tab?" element={<BursaryPortal />} />
         <Route path="/boarding/:tab?" element={<BoardingPortal />} />
         <Route path="/nurse" element={<NursePortal />} />
