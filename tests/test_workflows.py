@@ -1660,6 +1660,7 @@ class WorkflowTests(unittest.TestCase):
             'tutoring_default_commission_percent': 12.5,
             'tutoring_min_lesson_fee': 1000,
             'tutoring_max_lesson_fee': 5000,
+            'tutoring_price_rules': [{'subject':'Mathematics','class_name':'JSS 1A','teaching_mode':'online','arrangement':'individual','pricing_type':'range','min_fee':1000,'max_fee':5000}],
         }))
         self.assertIn('commission', app.validate_entity('SchoolSettings', {
             'tutoring_default_commission_percent': 101,
@@ -1668,6 +1669,54 @@ class WorkflowTests(unittest.TestCase):
             'tutoring_min_lesson_fee': 6000,
             'tutoring_max_lesson_fee': 5000,
         }))
+
+    def test_unrelated_school_settings_changes_do_not_send_timetable_notifications(self):
+        self.login()
+        with app.db() as conn:
+            settings_id=self.add_record(conn,'SchoolSettings',{
+                'school_name':'Example School','school_opening_time':'08:00','school_closing_time':'16:00',
+                'lesson_duration_minutes':40,'break_enabled':False,
+            })
+        with patch.object(app,'notify_timetable_configuration_change') as notify_timetable:
+            response=self.client.patch(f'/api/entities/SchoolSettings/{settings_id}',json={
+                'school_name':'Example School','school_opening_time':'08:00','school_closing_time':'16:00',
+                'lesson_duration_minutes':40,'break_enabled':False,
+                'external_results_url':'https://results.example.org','external_results_name':'Results','external_results_enabled':True,
+                'tutoring_enabled':True,'tutoring_default_commission_percent':10,
+            })
+            self.assertEqual(response.status_code,200,response.get_json())
+            notify_timetable.assert_not_called()
+            bulk=self.client.patch('/api/entities/SchoolSettings/bulk',json={'rows':[{
+                'id':settings_id,'school_name':'Example School','school_opening_time':'08:00','school_closing_time':'16:00',
+                'lesson_duration_minutes':40,'break_enabled':False,'tutoring_enabled':False,
+            }]})
+            self.assertEqual(bulk.status_code,200,bulk.get_json())
+            notify_timetable.assert_not_called()
+
+    def test_tutoring_application_uses_staff_photo_and_tutoring_notification_category(self):
+        teacher_email='tutor-apply@school.test'
+        self.add_account(teacher_email,'teacher')
+        with app.db() as conn:
+            self.add_record(conn,'StaffProfile',{'full_name':'Teacher Profile Name','email':teacher_email,'phone':'08012345678','photo_url':'/uploads/teacher-photo.jpg','role':'teacher'})
+        self.client.post('/api/auth/logout')
+        self.login(teacher_email,self.password)
+        response=self.client.post('/api/tutoring/applications',json={
+            'subjects':['Mathematics'],'classes':['JSS 1A'],'teaching_modes':['online'],
+            'qualifications':'B.Ed','experience':'5 years','description':'Clear teaching approach',
+            'availability':'Weekdays','lesson_duration':'60 minutes',
+        })
+        self.assertEqual(response.status_code,200,response.get_json())
+        self.assertEqual(response.get_json()['full_name'],'Teacher Profile Name')
+        self.assertEqual(response.get_json()['photo_url'],'/uploads/teacher-photo.jpg')
+        self.assertIn('tutoring',app.NOTIFICATION_CATEGORIES)
+
+    def test_principal_cannot_reconcile_tutoring_payment(self):
+        with app.db() as conn:
+            payment_id=self.add_record(conn,'TutoringPayment',{'teacher_email':'tutor@school.test','status':'pending_verification','amount':1000,'receipt_uri':'/uploads/proof.pdf','payment_method':'bank_transfer'})
+        self.client.post('/api/auth/logout')
+        self.login('principal@school.test',self.password)
+        response=self.client.patch(f'/api/tutoring/payments/{payment_id}',json={'status':'paid'})
+        self.assertEqual(response.status_code,403,response.get_json())
 
     def test_school_settings_saves_and_validates_public_application_url(self):
         with app.db() as conn:

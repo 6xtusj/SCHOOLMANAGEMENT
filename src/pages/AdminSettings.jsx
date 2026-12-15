@@ -77,10 +77,14 @@ const blank = {
   tutoring_min_lesson_fee: 0,
   tutoring_max_lesson_fee: 0,
   tutoring_transportation_enabled: true,
+  tutoring_max_transport_fee: 0,
+  tutoring_price_rules: [],
 };
 
 export default function AdminSettings() {
   const [form, setForm] = useState(blank);
+  const [tutoringSubjects, setTutoringSubjects] = useState([]);
+  const [tutoringClasses, setTutoringClasses] = useState([]);
   const [recordId, setRecordId] = useState(null);
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
@@ -125,6 +129,10 @@ export default function AdminSettings() {
   }, []);
 
   useEffect(() => {
+    Promise.all([base44.entities.Subject.list({ limit: 500 }), base44.entities.ClassArm.list({ limit: 500 })]).then(([subjects, classes]) => {
+      setTutoringSubjects(items(subjects).filter((row) => row.active !== false).map((row) => row.name).filter(Boolean));
+      setTutoringClasses(items(classes).filter((row) => row.active !== false).map((row) => row.display_name).filter(Boolean));
+    }).catch(() => {});
     (async () => {
       const res = await base44.entities.SchoolSettings.list({ sort: '-updated_date', limit: 1 });
       const record = items(res)[0];
@@ -157,7 +165,7 @@ export default function AdminSettings() {
 
   const set = (key) => (e) => {
     const value = e?.target ? e.target.value : e;
-    setForm((f) => ({ ...f, [key]: ['ca_weight', 'assignment_weight', 'test_weight', 'exam_weight', 'pass_mark', 'salary_payment_day', 'tutoring_default_commission_percent', 'tutoring_min_lesson_fee', 'tutoring_max_lesson_fee'].includes(key) ? Number(value) || 0 : value }));
+    setForm((f) => ({ ...f, [key]: ['ca_weight', 'assignment_weight', 'test_weight', 'exam_weight', 'pass_mark', 'salary_payment_day', 'tutoring_default_commission_percent', 'tutoring_min_lesson_fee', 'tutoring_max_lesson_fee', 'tutoring_max_transport_fee'].includes(key) ? Number(value) || 0 : value }));
     setSaved(false);
   };
 
@@ -211,6 +219,21 @@ export default function AdminSettings() {
 
   const total = Number(form.ca_weight) + Number(form.assignment_weight) + Number(form.test_weight) + Number(form.exam_weight);
 
+  const addTutoringPriceRule = () => setForm((current) => ({
+    ...current,
+    tutoring_price_rules: [...(current.tutoring_price_rules || []), {
+      id: `rule-${Date.now()}`, subject: '', class_name: '', teaching_mode: 'online', arrangement: 'individual',
+      number_of_students: '', pricing_type: 'range', fixed_fee: 0, min_fee: 0, max_fee: 0, unit: 'per_lesson',
+    }],
+  }));
+  const updateTutoringPriceRule = (index, key, value) => setForm((current) => ({
+    ...current,
+    tutoring_price_rules: (current.tutoring_price_rules || []).map((rule, i) => i === index ? { ...rule, [key]: value } : rule),
+  }));
+  const removeTutoringPriceRule = (index) => setForm((current) => ({
+    ...current, tutoring_price_rules: (current.tutoring_price_rules || []).filter((_, i) => i !== index),
+  }));
+
   const save = async () => {
     if (!loaded) return;
     if (form.public_base_url) {
@@ -246,6 +269,12 @@ export default function AdminSettings() {
     if (Number(form.tutoring_max_lesson_fee) > 0 && Number(form.tutoring_min_lesson_fee) > Number(form.tutoring_max_lesson_fee)) {
       window.alert('Minimum tutoring fee cannot be greater than the maximum fee.');
       return;
+    }
+    for (const rule of (form.tutoring_price_rules || [])) {
+      if (!rule.subject || !rule.class_name) { window.alert('Each tutoring price rule needs a subject and class.'); return; }
+      if (rule.pricing_type === 'fixed' && Number(rule.fixed_fee) <= 0) { window.alert('Enter a valid fixed tutoring fee.'); return; }
+      if (rule.pricing_type === 'minimum' && Number(rule.min_fee) <= 0) { window.alert('Enter a valid minimum tutoring fee.'); return; }
+      if (rule.pricing_type === 'range' && (Number(rule.min_fee) <= 0 || Number(rule.max_fee) < Number(rule.min_fee))) { window.alert('Enter a valid minimum and maximum for each tutoring price rule.'); return; }
     }
     if (Number(form.salary_payment_day) < 1 || Number(form.salary_payment_day) > 28) { window.alert('Monthly salary request day must be between 1 and 28.'); return; }
     if (form.session_start_date && form.session_end_date && form.session_end_date < form.session_start_date) { window.alert('Session end date cannot be before the session start date.'); return; }
@@ -488,6 +517,21 @@ export default function AdminSettings() {
             <Input type="number" min="0" value={form.tutoring_max_lesson_fee || 0} onChange={set('tutoring_max_lesson_fee')} />
           </Field>
         </div>
+        <div className="space-y-3 rounded-md border p-3">
+          <div className="flex flex-wrap items-center justify-between gap-2"><div><p className="text-sm font-medium">Subject and class pricing rules</p><p className="text-xs text-muted-foreground">Optional rules override the general minimum and maximum for the matching subject, class and lesson type.</p></div><Button type="button" size="sm" variant="outline" onClick={addTutoringPriceRule}>Add price rule</Button></div>
+          {(form.tutoring_price_rules || []).map((rule, index) => <div key={rule.id || index} className="grid gap-2 rounded-md bg-muted/30 p-3 sm:grid-cols-3">
+            <Field label="Subject"><Select value={rule.subject || ''} onValueChange={(value) => updateTutoringPriceRule(index, 'subject', value)}><SelectTrigger><SelectValue placeholder="Choose subject" /></SelectTrigger><SelectContent>{tutoringSubjects.map((subject) => <SelectItem key={subject} value={subject}>{subject}</SelectItem>)}</SelectContent></Select></Field>
+            <Field label="Class"><Select value={rule.class_name || ''} onValueChange={(value) => updateTutoringPriceRule(index, 'class_name', value)}><SelectTrigger><SelectValue placeholder="Choose class" /></SelectTrigger><SelectContent>{tutoringClasses.map((className) => <SelectItem key={className} value={className}>{className}</SelectItem>)}</SelectContent></Select></Field>
+            <Field label="Teaching mode"><Select value={rule.teaching_mode || 'online'} onValueChange={(value) => updateTutoringPriceRule(index, 'teaching_mode', value)}><SelectTrigger><SelectValue /></SelectTrigger><SelectContent><SelectItem value="online">Online</SelectItem><SelectItem value="private">Private/home</SelectItem></SelectContent></Select></Field>
+            <Field label="Arrangement"><Select value={rule.arrangement || 'individual'} onValueChange={(value) => updateTutoringPriceRule(index, 'arrangement', value)}><SelectTrigger><SelectValue /></SelectTrigger><SelectContent><SelectItem value="individual">Individual</SelectItem><SelectItem value="group">Group</SelectItem></SelectContent></Select></Field>
+            <Field label="Pricing rule"><Select value={rule.pricing_type || 'range'} onValueChange={(value) => updateTutoringPriceRule(index, 'pricing_type', value)}><SelectTrigger><SelectValue /></SelectTrigger><SelectContent><SelectItem value="fixed">Fixed price</SelectItem><SelectItem value="minimum">Minimum price</SelectItem><SelectItem value="range">Minimum–maximum</SelectItem></SelectContent></Select></Field>
+            {rule.pricing_type === 'fixed' ? <Field label="Fixed fee"><Input type="number" min="0" value={rule.fixed_fee ?? 0} onChange={(event) => updateTutoringPriceRule(index, 'fixed_fee', Number(event.target.value) || 0)} /></Field> : <><Field label="Minimum fee"><Input type="number" min="0" value={rule.min_fee ?? 0} onChange={(event) => updateTutoringPriceRule(index, 'min_fee', Number(event.target.value) || 0)} /></Field>{rule.pricing_type === 'range' && <Field label="Maximum fee"><Input type="number" min="0" value={rule.max_fee ?? 0} onChange={(event) => updateTutoringPriceRule(index, 'max_fee', Number(event.target.value) || 0)} /></Field>}</>}
+            <Field label="Price unit"><Select value={rule.unit || 'per_lesson'} onValueChange={(value) => updateTutoringPriceRule(index, 'unit', value)}><SelectTrigger><SelectValue /></SelectTrigger><SelectContent><SelectItem value="per_lesson">Per lesson</SelectItem><SelectItem value="per_hour">Per hour</SelectItem></SelectContent></Select></Field>
+            <Field label="Group size (optional)"><Input type="number" min="2" value={rule.number_of_students || ''} onChange={(event) => updateTutoringPriceRule(index, 'number_of_students', event.target.value ? Number(event.target.value) : '')} placeholder="Any group size" /></Field>
+            <div className="flex items-end"><Button type="button" variant="ghost" size="sm" onClick={() => removeTutoringPriceRule(index)}>Remove rule</Button></div>
+          </div>)}
+          {!(form.tutoring_price_rules || []).length && <p className="text-xs text-muted-foreground">No subject-specific rules yet. The general minimum and maximum above will apply.</p>}
+        </div>
         <div className="flex items-center justify-between rounded-md border p-3">
           <div>
             <p className="text-sm font-medium">Allow transportation fees</p>
@@ -498,6 +542,7 @@ export default function AdminSettings() {
             onCheckedChange={(checked) => setForm((current) => ({ ...current, tutoring_transportation_enabled: checked }))}
           />
         </div>
+        <Field label="Maximum transportation fee (₦; 0 means no separate cap beyond school policy)"><Input type="number" min="0" value={form.tutoring_max_transport_fee || 0} onChange={set('tutoring_max_transport_fee')} /></Field>
         <Button type="button" onClick={save} disabled={saving || !loaded}>
           {saving && <Loader2 className="mr-2 h-4 w-4 animate-spin" />} Save tutoring marketplace
         </Button>

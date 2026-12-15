@@ -720,7 +720,7 @@ def log_email_delivery(to_email, subject, status, error=None):
         app.logger.exception('Email delivery status could not be recorded')
 
 
-NOTIFICATION_CATEGORIES = ('finance', 'academics', 'attendance', 'notices', 'requests', 'library', 'admissions', 'approvals', 'operations')
+NOTIFICATION_CATEGORIES = ('finance', 'academics', 'attendance', 'notices', 'requests', 'library', 'admissions', 'approvals', 'operations', 'tutoring')
 DEFAULT_NOTIFICATION_PREFERENCES = {category: True for category in NOTIFICATION_CATEGORIES}
 DEFAULT_PUSH_PREFERENCES = {category: False for category in NOTIFICATION_CATEGORIES}
 
@@ -815,6 +815,8 @@ def notification_destination(user_id, category, subject, body):
         return '/admin/admissions'
     if 'result' in text or 'academic' in text:
         return '/admin/results' if role in ('admin', 'principal') else '/teacher/results'
+    if category == 'tutoring':
+        return {'admin': '/admin/tutoring', 'principal': '/principal/tutoring', 'bursar': '/bursary/tutoring', 'teacher': '/teacher/tutoring', 'parent': '/parent/tutoring', 'student': '/student/tutoring'}.get(role, '/account/notifications')
     if category == 'finance':
         return '/principal/finance' if role == 'principal' else ('/bursary' if role == 'bursar' else '/student/finance')
     if category == 'requests':
@@ -3087,6 +3089,33 @@ def validate_entity(name, data, partial=False):
             return 'Tutoring lesson fees cannot be negative.'
         if maximum_fee > 0 and minimum_fee > maximum_fee:
             return 'Minimum tutoring fee cannot be greater than the maximum fee.'
+        try:
+            transport_cap=float(data.get('tutoring_max_transport_fee') or 0)
+        except (TypeError,ValueError):
+            return 'Maximum tutoring transportation fee must be a number.'
+        if transport_cap < 0:
+            return 'Maximum tutoring transportation fee cannot be negative.'
+        price_rules=data.get('tutoring_price_rules') or []
+        if not isinstance(price_rules,list):
+            return 'Tutoring price rules must be a list.'
+        for rule in price_rules:
+            if not isinstance(rule,dict) or not rule.get('subject') or not rule.get('class_name'):
+                return 'Each tutoring price rule must include a subject and class.'
+            pricing_type=str(rule.get('pricing_type') or 'range')
+            if pricing_type not in ('fixed','minimum','range'):
+                return 'Invalid tutoring price rule type.'
+            try:
+                fixed=float(rule.get('fixed_fee') or 0); rule_min=float(rule.get('min_fee') or 0); rule_max=float(rule.get('max_fee') or 0)
+            except (TypeError,ValueError):
+                return 'Tutoring price rule amounts must be numbers.'
+            if min(fixed,rule_min,rule_max)<0:
+                return 'Tutoring price rule amounts cannot be negative.'
+            if pricing_type=='fixed' and fixed<=0:
+                return 'Fixed tutoring price rules require a positive fee.'
+            if pricing_type=='minimum' and rule_min<=0:
+                return 'Minimum tutoring price rules require a positive minimum.'
+            if pricing_type=='range' and (rule_min<=0 or rule_max<rule_min):
+                return 'Tutoring price ranges require a valid minimum and maximum.'
     # Enforce the school's class/track structure on all new writes, not only in the UI.
     if name == 'ClassArm':
         level = str(data.get('level', '')).strip().upper().replace(' ', '')
@@ -4560,6 +4589,34 @@ TIMETABLE_SETTING_FIELDS = {
 }
 
 
+def _timetable_settings_changed(old_settings, new_settings):
+    """True only when a timetable-specific value actually changes.
+
+    Settings forms submit the complete SchoolSettings object, so checking only
+    submitted keys causes unrelated saves to send timetable-change emails.
+    """
+    old_settings = old_settings or {}
+    new_settings = new_settings or {}
+    def normalized(key, value):
+        if key == 'break_enabled':
+            if isinstance(value, str): return value.strip().lower() in ('1','true','yes','on')
+            return bool(value)
+        if key == 'lesson_duration_minutes':
+            try: return int(value) if value not in (None,'') else None
+            except (TypeError,ValueError): return str(value).strip()
+        return str(value or '').strip()
+    return any(normalized(key,old_settings.get(key)) != normalized(key,new_settings.get(key)) for key in TIMETABLE_SETTING_FIELDS)
+
+
+def _safe_tutoring_notification(callback, *args, **kwargs):
+    """A notification failure must never turn a saved tutoring action into an API failure."""
+    try:
+        return callback(*args, **kwargs)
+    except Exception:
+        app.logger.exception('Tutoring notification delivery failed')
+        return False
+
+
 def _time_minutes(value):
     if not isinstance(value, str) or not re.fullmatch(r'\d{2}:\d{2}', value):
         return None
@@ -4820,12 +4877,15 @@ def entity_bulk_create(name):
 def entity_bulk_update(name):
     name=clean_entity(name); user=current_user(); rows=(request.get_json(silent=True) or {}).get('rows',[])
     if name in ('FeeItem','StaffPayment'): return jsonify(error='Financial changes must be submitted through the Principal-approved Bursary workflow.'),403
-    updated=[]; notifications=[]
+    updated=[]; notifications=[]; timetable_settings_changed=False
     with db() as c:
         for patch in rows:
             rid=patch.get('id'); old=c.execute('SELECT * FROM records WHERE id=? AND entity=?',(rid,name)).fetchone()
             if not old: continue
             data=json.loads(old['data'])
+            if name == 'SchoolSettings':
+                proposed_settings=dict(data); proposed_settings.update({k:v for k,v in patch.items() if k!='id'})
+                timetable_settings_changed = timetable_settings_changed or _timetable_settings_changed(data, proposed_settings)
             if name == 'User' and set(patch).intersection({'role','account_status'}) and not is_primary_admin_id(user['id'], c):
                 return jsonify(error='Only the Primary Admin can change portal account roles or account status.'),403
             if name == 'User' and str(patch.get('role', data.get('role','user'))).lower() == 'admin' and str(data.get('role','user')).lower() != 'admin' and not is_primary_admin_id(user['id'], c):
@@ -4860,7 +4920,7 @@ def entity_bulk_update(name):
                 if timetable_error:
                     c.rollback()
                     return jsonify(error=timetable_error),409
-            if name == 'SchoolSettings' and TIMETABLE_SETTING_FIELDS.intersection(patch):
+            if name == 'SchoolSettings' and timetable_settings_changed:
                 settings_error = _timetable_existing_schedule_error(c, data)
                 if settings_error:
                     c.rollback()
@@ -4905,9 +4965,7 @@ def entity_bulk_update(name):
     if name == 'TimetableEntry':
         for record in updated:
             notify_timetable_entry_change(record, 'updated')
-    if name == 'SchoolSettings' and set(TIMETABLE_SETTING_FIELDS).intersection(
-        key for patch in rows for key in patch if key != 'id'
-    ):
+    if name == 'SchoolSettings' and timetable_settings_changed:
         notify_timetable_configuration_change()
     return jsonify(updated)
 
@@ -4953,8 +5011,10 @@ def entity_create(name):
         if user['role']=='teacher' and not teacher_has_syllabus_assignment(user,data.get('class_arm_id'),data.get('subject_id')):
             return jsonify(error='Upload materials only for a subject and class assigned to you.'),403
     if not can_write(user,name,'create',data): return jsonify(error='You do not have permission to create this record.'),403
-    rid=str(uuid.uuid4()); stamp=now()
+    rid=str(uuid.uuid4()); stamp=now(); timetable_settings_changed=False
     with db() as c:
+        if name == 'SchoolSettings':
+            timetable_settings_changed = _timetable_settings_changed(_timetable_settings(c), data)
         if name == 'Student':
             if not str(data.get('admission_no') or '').strip():
                 data['admission_no'] = _next_admission_number(c, data.get('admission_date'))
@@ -4981,7 +5041,7 @@ def entity_create(name):
         if name == 'TimetableEntry':
             timetable_error = _timetable_entry_error(c, data)
             if timetable_error: return jsonify(error=timetable_error),409
-        if name == 'SchoolSettings' and TIMETABLE_SETTING_FIELDS.intersection(data):
+        if name == 'SchoolSettings' and timetable_settings_changed:
             settings_error = _timetable_existing_schedule_error(c, data)
             if settings_error: return jsonify(error=settings_error),400
         if name == 'ClassArm' and class_arm_exists(c, data):
@@ -5000,7 +5060,7 @@ def entity_create(name):
         notify_notice_recipients(data)
     elif name == 'TimetableEntry':
         notify_timetable_entry_change(dict(data, id=rid), 'added')
-    elif name == 'SchoolSettings' and set(TIMETABLE_SETTING_FIELDS).intersection(data):
+    elif name == 'SchoolSettings' and timetable_settings_changed:
         notify_timetable_configuration_change()
     return jsonify(dict(data,id=rid,created_date=stamp,updated_date=stamp)),201
 
@@ -5073,6 +5133,7 @@ def entity_update(name,rid):
         old=c.execute('SELECT * FROM records WHERE id=? AND entity=?',(rid,name)).fetchone()
         if not old: return jsonify(error='Record not found.'),404
         data=json.loads(old['data'])
+        timetable_settings_changed = name == 'SchoolSettings' and _timetable_settings_changed(data, {**data, **patch})
         if name == 'User' and set(patch).intersection({'role','account_status'}) and not is_primary_admin_id(user['id'], c):
             return jsonify(error='Only the Primary Admin can change portal account roles or account status.'),403
         if name == 'User' and str(patch.get('role', data.get('role','user'))).lower() == 'admin' and str(data.get('role','user')).lower() != 'admin' and not is_primary_admin_id(user['id'], c):
@@ -5097,7 +5158,7 @@ def entity_update(name,rid):
         if name == 'TimetableEntry':
             timetable_error = _timetable_entry_error(c, data, exclude_id=rid)
             if timetable_error: return jsonify(error=timetable_error),409
-        if name == 'SchoolSettings' and TIMETABLE_SETTING_FIELDS.intersection(patch):
+        if name == 'SchoolSettings' and timetable_settings_changed:
             settings_error = _timetable_existing_schedule_error(c, data)
             if settings_error: return jsonify(error=settings_error),400
         if name == 'ClassArm' and class_arm_exists(c,data,exclude_id=rid):
@@ -5132,7 +5193,7 @@ def entity_update(name,rid):
                      f'Your school portal account details were updated. Current role: {data.get("role", "unchanged")}.')
     if name == 'TimetableEntry':
         notify_timetable_entry_change(dict(data, id=rid), 'updated')
-    if name == 'SchoolSettings' and set(TIMETABLE_SETTING_FIELDS).intersection(patch):
+    if name == 'SchoolSettings' and timetable_settings_changed:
         notify_timetable_configuration_change()
     return jsonify(dict(data,id=rid,created_date=old['created_date'],updated_date=now()))
 
@@ -5483,8 +5544,34 @@ def paystack_initialize():
             settings=json.loads(setting_row['data']) if setting_row else {}
             session_name=str(body.get('session') or settings.get('session') or '')
             term_name=str(body.get('term') or settings.get('term') or '')
-            if not session_name or not term_name: return jsonify(error='The current academic session and term must be configured before accepting payments.'),400
-            fee_total,fee_name,category=_paystack_fee_for_student(c,student,fee_id,session_name,term_name)
+            if fee_id.startswith('tutoring:'):
+                if user.get('role') != 'parent': return jsonify(error='A parent or authorised guardian must pay for tutoring.'),403
+                tutoring_parts=fee_id.split(':')
+                tutoring_request_id=tutoring_parts[1] if len(tutoring_parts)>1 else ''
+                tutoring_request=next((item for item in _tutoring_records('TutoringRequest') if item.get('id')==tutoring_request_id),None)
+                if not tutoring_request or tutoring_request.get('status')!='accepted': return jsonify(error='The tutoring quotation must be accepted before online payment.'),400
+                if str(tutoring_request.get('student_id') or '')!=student_id: return jsonify(error='This tutoring payment is not linked to the selected student.'),403
+                tutoring_quote=tutoring_request.get('quotation') or {}
+                tutoring_lesson_number=int(tutoring_parts[2]) if len(tutoring_parts)>2 else 0
+                tutoring_per_lesson=str(tutoring_quote.get('payment_arrangement') or 'package_upfront')=='per_lesson'
+                if tutoring_per_lesson and not 1 <= tutoring_lesson_number <= max(1,int(tutoring_quote.get('number_of_lessons') or 1)): return jsonify(error='Choose a valid lesson number for payment.'),400
+                if not tutoring_per_lesson: tutoring_lesson_number=0
+                tutoring_payment=next((item for item in _tutoring_records('TutoringPayment') if item.get('request_id')==tutoring_request_id and int(item.get('lesson_number') or 0)==tutoring_lesson_number and item.get('status') not in ('failed','declined','refunded')),None)
+                if tutoring_payment and tutoring_payment.get('status') in ('paid','pending_verification'): return jsonify(error='A payment for this tutoring package or lesson is already recorded.'),409
+                duration_match=re.search(r'(\d+)',str(tutoring_quote.get('lesson_duration') or '60')); duration_hours=(int(duration_match.group(1)) if duration_match else 60)/60
+                unit_multiplier=duration_hours if tutoring_quote.get('price_unit')=='per_hour' else 1
+                if tutoring_per_lesson:
+                    fee_total=float(tutoring_quote.get('teaching_fee') or 0)*unit_multiplier
+                    if tutoring_lesson_number==1: fee_total+=float(tutoring_quote.get('transportation_fee') or 0)
+                    fee_id=f'tutoring:{tutoring_request_id}:{tutoring_lesson_number}'
+                else:
+                    fee_total=float(tutoring_quote.get('total') or 0)
+                    fee_id=f'tutoring:{tutoring_request_id}'
+                fee_name='Tutoring: '+str(tutoring_request.get('subject') or 'Lesson')
+                category='tutoring'
+            else:
+                if not session_name or not term_name: return jsonify(error='The current academic session and term must be configured before accepting payments.'),400
+                fee_total,fee_name,category=_paystack_fee_for_student(c,student,fee_id,session_name,term_name)
             if fee_total<=0: return jsonify(error='There is no payable amount configured for this fee.'),400
             pending=c.execute("SELECT reference,gateway_response FROM paystack_transactions WHERE student_id=? AND fee_id=? AND session=? AND term=? AND status='pending' AND created_at>? ORDER BY created_at DESC LIMIT 1",(student_id,fee_id,session_name,term_name,(datetime.now(timezone.utc)-timedelta(hours=2)).isoformat())).fetchone()
             if pending:
@@ -5493,17 +5580,18 @@ def paystack_initialize():
                 return jsonify(error='A payment attempt is already pending. Please refresh your payment history or contact the Bursary before starting another payment.'),409
             try: amount=float(body.get('amount',fee_total))
             except (TypeError,ValueError): return jsonify(error='Enter a valid payment amount.'),400
-            payment_check={'student_id':student_id,'fee_id':fee_id,'fee_category':category,'amount':amount,'session':session_name,'term':term_name}
-            fee_error=payment_fee_error(c,payment_check)
-            if fee_error: return jsonify(error=fee_error),400
+            if category != 'tutoring':
+                payment_check={'student_id':student_id,'fee_id':fee_id,'fee_category':category,'amount':amount,'session':session_name,'term':term_name}
+                fee_error=payment_fee_error(c,payment_check)
+                if fee_error: return jsonify(error=fee_error),400
             manual_pending=c.execute("SELECT id FROM fee_payment_submissions WHERE student_id=? AND session=? AND term=? AND status IN ('pending','approved') AND ((?='school_fees' AND fee_category='school_fee') OR (?<>'school_fees' AND fee_id=?)) LIMIT 1",(student_id,session_name,term_name,fee_id,fee_id,fee_id)).fetchone()
-            if manual_pending: return jsonify(error='A bank-transfer receipt for this fee is already pending or approved. Check payment history before starting another payment.'),409
+            if category != 'tutoring' and manual_pending: return jsonify(error='A bank-transfer receipt for this fee is already pending or approved. Check payment history before starting another payment.'),409
             reference='SCH-'+uuid.uuid4().hex.upper(); amount_kobo=int(round(amount*100))
             base=public_base_url()
             if not base: return jsonify(error='Set the Public application URL before starting an online payment.'),503
             callback_url=base+callback_path+'?paystack_return=1'
             student_email=student.get('user_email') or student.get('student_email') or user.get('email') or ''
-            metadata={'student_id':student_id,'student_name':student.get('full_name',''),'admission_no':student.get('admission_no',''),'fee_id':fee_id,'fee_name':fee_name,'fee_category':category,'session':session_name,'term':term_name,'initiated_by':user['id']}
+            metadata={'student_id':student_id,'student_name':student.get('full_name',''),'admission_no':student.get('admission_no',''),'fee_id':fee_id,'fee_name':fee_name,'fee_category':category,'tutoring_request_id':tutoring_request_id if category == 'tutoring' else '', 'session':session_name,'term':term_name,'initiated_by':user['id']}
         gateway=_paystack_request('/transaction/initialize',{'email':student_email,'amount':amount_kobo,'currency':'NGN','reference':reference,'callback_url':callback_url,'metadata':metadata})
         with db() as c:
             c.execute('INSERT INTO paystack_transactions(id,reference,student_id,fee_id,fee_name,amount_kobo,session,term,initiated_by,status,gateway_response,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',(str(uuid.uuid4()),reference,student_id,fee_id,fee_name,amount_kobo,session_name,term_name,user['id'],'pending',json.dumps({'authorization_url':gateway.get('authorization_url')}),now()))
@@ -5530,23 +5618,56 @@ def _verify_paystack_reference(reference):
         if row['status']=='success': return dict(row),None
         if str(gateway.get('reference') or '')!=reference: return None,('The verified payment reference does not match the school transaction.',409)
         if int(gateway.get('amount') or 0)!=int(row['amount_kobo']) or str(gateway.get('currency') or '').upper()!='NGN': return None,('The verified amount or currency does not match the school invoice.',409)
-        duplicate=c.execute("SELECT id FROM records WHERE entity='Payment' AND json_extract(data,'$.reference')=? LIMIT 1",(reference,)).fetchone()
-        payment_id=duplicate['id'] if duplicate else str(uuid.uuid4())
-        if not duplicate:
-            student_row=c.execute("SELECT data FROM records WHERE entity='Student' AND id=?",(row['student_id'],)).fetchone()
-            student=json.loads(student_row['data']) if student_row else {}; stamp=now()
-            fee_error=payment_fee_error(c,{'student_id':row['student_id'],'fee_id':row['fee_id'],'fee_category':'school_fee' if row['fee_id']=='school_fees' else 'other_fee','amount':row['amount_kobo']/100,'session':row['session'],'term':row['term'],'_ignore_paystack_reference':reference})
-            if fee_error: return None,('The verified payment cannot be applied to the current fee balance: '+fee_error,409)
-            payment={'student_id':row['student_id'],'student_name':student.get('full_name') or '','student_email':student.get('user_email') or student.get('student_email') or '', 'guardian_email':student.get('guardian_email') or '', 'admission_no':student.get('admission_no') or '', 'class_arm_name':student.get('class_arm_name') or student.get('level') or '', 'amount':row['amount_kobo']/100,'paid_on':str(gateway.get('paid_at') or stamp)[:10],'method':'Paystack online','reference':reference,'session':row['session'],'term':row['term'],'fee_id':row['fee_id'],'fee_name':row['fee_name'],'fee_category':'school_fee' if row['fee_id']=='school_fees' else 'other_fee','type':'payment','receipt_no':'RCPT-'+datetime.now().strftime('%Y%m%d')+'-'+reference[-8:],'note':'Verified automatically through Paystack.','recorded_by':'Paystack'}
-            c.execute('INSERT INTO records(id,entity,data,created_date,updated_date) VALUES(?,?,?,?,?)',(payment_id,'Payment',json.dumps(payment),stamp,stamp))
-        c.execute("UPDATE paystack_transactions SET status='success',payment_record_id=?,gateway_response=?,verified_at=? WHERE reference=?",(payment_id,json.dumps({'status':gateway.get('status'),'channel':gateway.get('channel'),'paid_at':gateway.get('paid_at')}),now(),reference))
-        result=dict(c.execute('SELECT * FROM paystack_transactions WHERE reference=?',(reference,)).fetchone())
+        if str(row['fee_id']).startswith('tutoring:'):
+            tutoring_parts=str(row['fee_id']).split(':')
+            tutoring_request_id=tutoring_parts[1]
+            tutoring_lesson_number=int(tutoring_parts[2]) if len(tutoring_parts)>2 else 0
+            tutoring_rows=c.execute("SELECT id,data FROM records WHERE entity='TutoringPayment' AND json_extract(data,'$.request_id')=? ORDER BY created_date DESC",(tutoring_request_id,)).fetchall()
+            matching_tutoring_payment=next((item for item in tutoring_rows if int(json.loads(item['data']).get('lesson_number') or 0)==tutoring_lesson_number),None)
+            if matching_tutoring_payment:
+                tutoring_payment_id=matching_tutoring_payment['id']; tutoring_payment=json.loads(matching_tutoring_payment['data'])
+                tutoring_payment.update(status='paid',payment_method='paystack',reference=reference,gateway_verified=True,verified_at=now(),paid_at=str(gateway.get('paid_at') or now()),amount_paid=row['amount_kobo']/100,outstanding_amount=0)
+                c.execute('UPDATE records SET data=?,updated_date=? WHERE id=?',(json.dumps(tutoring_payment),now(),tutoring_payment_id))
+            else:
+                tutoring_request=next((item for item in _tutoring_records('TutoringRequest') if item.get('id')==tutoring_request_id),None)
+                if not tutoring_request: return None,('The tutoring booking linked to this payment no longer exists.',404)
+                quotation=tutoring_request.get('quotation') or {}; total=row['amount_kobo']/100
+                payment_arrangement=str(quotation.get('payment_arrangement') or 'package_upfront')
+                duration_match=re.search(r'(\d+)',str(quotation.get('lesson_duration') or '60')); duration_hours=(int(duration_match.group(1)) if duration_match else 60)/60
+                unit_multiplier=duration_hours if quotation.get('price_unit')=='per_hour' else 1
+                commission=float(tutoring_request.get('commission_percent_snapshot',_tutoring_settings().get('tutoring_default_commission_percent') or 0))
+                commission_base=float(quotation.get('teaching_fee') or total)*unit_multiplier*(1 if payment_arrangement=='per_lesson' else int(quotation.get('number_of_lessons') or 1))
+                commission_amount=round(commission_base*commission/100,2)
+                tutoring_payment={'request_id':tutoring_request_id,'lesson_number':tutoring_lesson_number,'payment_arrangement':payment_arrangement,'student_id':row['student_id'],'student_name':tutoring_request.get('student_name'),'guardian_email':tutoring_request.get('guardian_email'),'teacher_email':tutoring_request.get('teacher_email'),'tutor_name':tutoring_request.get('tutor_name'),'subject':tutoring_request.get('subject'),'amount':total,'amount_required':total,'amount_paid':total,'outstanding_amount':0,'commission_percent':commission,'commission_amount':commission_amount,'tutor_earnings':round(total-commission_amount,2),'status':'paid','payment_method':'paystack','reference':reference,'gateway_verified':True,'verified_at':now(),'paid_at':str(gateway.get('paid_at') or now())}
+                tutoring_payment_id=str(uuid.uuid4()); stamp=now()
+                c.execute('INSERT INTO records(id,entity,data,created_date,updated_date) VALUES(?,?,?,?,?)',(tutoring_payment_id,'TutoringPayment',json.dumps(tutoring_payment),stamp,stamp))
+            c.execute("UPDATE paystack_transactions SET status='success',payment_record_id=?,gateway_response=?,verified_at=? WHERE reference=?",(tutoring_payment_id,json.dumps({'status':gateway.get('status'),'channel':gateway.get('channel'),'paid_at':gateway.get('paid_at')}),now(),reference))
+            result=dict(c.execute('SELECT * FROM paystack_transactions WHERE reference=?',(reference,)).fetchone())
+            duplicate=None; payment_id=tutoring_payment_id
+        else:
+            duplicate=c.execute("SELECT id FROM records WHERE entity='Payment' AND json_extract(data,'$.reference')=? LIMIT 1",(reference,)).fetchone()
+            payment_id=duplicate['id'] if duplicate else str(uuid.uuid4())
+            if not duplicate:
+                student_row=c.execute("SELECT data FROM records WHERE entity='Student' AND id=?",(row['student_id'],)).fetchone()
+                student=json.loads(student_row['data']) if student_row else {}; stamp=now()
+                fee_error=payment_fee_error(c,{'student_id':row['student_id'],'fee_id':row['fee_id'],'fee_category':'school_fee' if row['fee_id']=='school_fees' else 'other_fee','amount':row['amount_kobo']/100,'session':row['session'],'term':row['term'],'_ignore_paystack_reference':reference})
+                if fee_error: return None,('The verified payment cannot be applied to the current fee balance: '+fee_error,409)
+                payment={'student_id':row['student_id'],'student_name':student.get('full_name') or '','student_email':student.get('user_email') or student.get('student_email') or '', 'guardian_email':student.get('guardian_email') or '', 'admission_no':student.get('admission_no') or '', 'class_arm_name':student.get('class_arm_name') or student.get('level') or '', 'amount':row['amount_kobo']/100,'paid_on':str(gateway.get('paid_at') or stamp)[:10],'method':'Paystack online','reference':reference,'session':row['session'],'term':row['term'],'fee_id':row['fee_id'],'fee_name':row['fee_name'],'fee_category':'school_fee' if row['fee_id']=='school_fees' else 'other_fee','type':'payment','receipt_no':'RCPT-'+datetime.now().strftime('%Y%m%d')+'-'+reference[-8:],'note':'Verified automatically through Paystack.','recorded_by':'Paystack'}
+                c.execute('INSERT INTO records(id,entity,data,created_date,updated_date) VALUES(?,?,?,?,?)',(payment_id,'Payment',json.dumps(payment),stamp,stamp))
+            c.execute("UPDATE paystack_transactions SET status='success',payment_record_id=?,gateway_response=?,verified_at=? WHERE reference=?",(payment_id,json.dumps({'status':gateway.get('status'),'channel':gateway.get('channel'),'paid_at':gateway.get('paid_at')}),now(),reference))
+            result=dict(c.execute('SELECT * FROM paystack_transactions WHERE reference=?',(reference,)).fetchone())
     audit({'id':result['initiated_by'],'role':'system','email':'paystack'},'paystack_payment_verified','payment',reference,{'payment_record_id':payment_id,'amount':result['amount_kobo']/100})
-    if not duplicate:
+    if not duplicate and not str(result.get('fee_id') or '').startswith('tutoring:'):
         with db() as c:
             payment_row=c.execute("SELECT data FROM records WHERE id=? AND entity='Payment'",(payment_id,)).fetchone()
         if payment_row:
             notify_payment_contacts(dict(json.loads(payment_row['data']), id=payment_id))
+    elif str(result.get('fee_id') or '').startswith('tutoring:'):
+        with db() as c:
+            tutoring_row=c.execute("SELECT data FROM records WHERE id=? AND entity='TutoringPayment'",(payment_id,)).fetchone()
+        tutoring_payment=json.loads(tutoring_row['data']) if tutoring_row else {}
+        for recipient in {tutoring_payment.get('guardian_email'), tutoring_payment.get('teacher_email')} - {None, ''}:
+            _safe_tutoring_notification(notify_email, recipient, 'tutoring', 'Tutoring payment successful', 'A tutoring payment was verified successfully.')
     return result,None
 
 
@@ -5801,9 +5922,16 @@ def serve_upload(filename):
         for rec in c.execute("SELECT entity,data FROM records").fetchall():
             try: data=json.loads(rec['data'])
             except Exception: continue
-            if uri not in (data.get('file_uri'),data.get('photo_url')): continue
-            if can_read(user,rec['entity'],data):
-                allowed=True; break
+            if uri not in (data.get('file_uri'),data.get('photo_url'),data.get('receipt_uri')): continue
+            if rec['entity']=='TutoringPayment' and uri==data.get('receipt_uri'):
+                if user['role'] in ('admin','bursar'):
+                    allowed=True
+                elif user['role']=='parent':
+                    linked_ids={str(x.get('_record_id') or x.get('id') or '') for x in linked_students(user)}
+                    allowed=str(data.get('student_id') or '') in linked_ids and str(data.get('guardian_email') or '').lower()==str(user.get('email') or '').lower()
+            elif can_read(user,rec['entity'],data):
+                allowed=True
+            if allowed: break
         if not allowed:
             docs=c.execute('SELECT * FROM curriculum_documents WHERE file_uri=?',(uri,)).fetchall()
             for doc in docs:
@@ -7717,36 +7845,61 @@ def tutoring_workspace():
     requests=_tutoring_records('TutoringRequest')
     lessons=_tutoring_records('TutoringLesson')
     payments=_tutoring_records('TutoringPayment')
+    payouts=_tutoring_records('TutoringPayout')
+    reviews=_tutoring_records('TutoringReview')
     role=user.get('role')
     email=str(user.get('email') or '').strip().lower()
+    subjects = [row.get('name') for row in _tutoring_records('Subject') if row.get('active', True) and row.get('name')]
+    classes = [row.get('display_name') for row in _tutoring_records('ClassArm') if row.get('active', True) and row.get('display_name')]
+    staff_profiles = _tutoring_records('StaffProfile')
+    staff_by_email = {str(row.get('email') or '').strip().lower(): row for row in staff_profiles if row.get('email')}
+    parent_students = linked_students(user) if role in ('parent', 'student') else []
+    for application in applications:
+        tutor_reviews=[review for review in reviews if str(review.get('teacher_email') or '').lower()==str(application.get('teacher_email') or '').lower()]
+        application['review_count']=len(tutor_reviews)
+        application['rating_average']=round(sum(float(review.get('overall_rating') or 0) for review in tutor_reviews)/len(tutor_reviews),1) if tutor_reviews else None
+        profile = staff_by_email.get(str(application.get('teacher_email') or '').strip().lower(), {})
+        # StaffProfile is the single source of truth for a teacher's photograph.
+        application['photo_url'] = profile.get('photo_url') or application.get('photo_url') or ''
 
     if role=='teacher':
         applications=[row for row in applications if str(row.get('teacher_email') or '').lower()==email]
         requests=[row for row in requests if str(row.get('teacher_email') or '').lower()==email]
         lessons=[row for row in lessons if str(row.get('teacher_email') or '').lower()==email]
         payments=[row for row in payments if str(row.get('teacher_email') or '').lower()==email]
+        payouts=[row for row in payouts if str(row.get('teacher_email') or '').lower()==email]
+        reviews=[row for row in reviews if str(row.get('teacher_email') or '').lower()==email]
     elif role=='parent':
-        linked_ids={str(x.get('_record_id') or x.get('id') or '') for x in linked_students(user)}
+        linked_ids={str(x.get('_record_id') or x.get('id') or '') for x in parent_students}
         applications=[row for row in applications if row.get('status')=='approved' and row.get('active') is not False]
-        requests=[row for row in requests if str(row.get('student_id') or '') in linked_ids or str(row.get('guardian_email') or '').lower()==email]
-        lessons=[row for row in lessons if str(row.get('student_id') or '') in linked_ids]
+        requests=[row for row in requests if str(row.get('student_id') or '') in linked_ids or bool(linked_ids.intersection(set(map(str,row.get('group_student_ids') or [])))) or str(row.get('guardian_email') or '').lower()==email]
+        lessons=[row for row in lessons if str(row.get('student_id') or '') in linked_ids or bool(linked_ids.intersection(set(map(str,row.get('group_student_ids') or []))))]
         payments=[row for row in payments if str(row.get('student_id') or '') in linked_ids or str(row.get('guardian_email') or '').lower()==email]
+        payouts=[]
+        reviews=[row for row in reviews if str(row.get('guardian_email') or '').lower()==email]
     elif role=='student':
         linked_ids={str(x.get('_record_id') or x.get('id') or '') for x in linked_students(user)}
-        applications=[row for row in applications if row.get('status')=='approved' and row.get('active') is not False]
-        requests=[row for row in requests if str(row.get('student_id') or '') in linked_ids or str(row.get('student_email') or '').lower()==email]
-        lessons=[row for row in lessons if str(row.get('student_id') or '') in linked_ids]
-        payments=[row for row in payments if str(row.get('student_id') or '') in linked_ids]
+        applications=[]
+        requests=[]
+        lessons=[row for row in lessons if str(row.get('student_id') or '') in linked_ids or bool(linked_ids.intersection(set(map(str,row.get('group_student_ids') or [])))) or str(row.get('student_email') or '').lower()==email]
+        payments=[]
+        payouts=[]
+        reviews=[]
     elif role not in ('admin','principal','bursar'):
-        applications=[]; requests=[]; lessons=[]; payments=[]
+        applications=[]; requests=[]; lessons=[]; payments=[]; payouts=[]; reviews=[]
 
     visible_lessons=[]
     for lesson in lessons:
         row=dict(lesson)
-        is_party=(role=='admin' or role=='principal' or role=='bursar'
+        user_student_ids={str(item.get('_record_id') or item.get('id') or '') for item in linked_students(user)} if role in ('parent','student') else set()
+        group_member=bool(user_student_ids.intersection(set(map(str,row.get('group_student_ids') or []))))
+        is_party=(role=='admin' or role=='principal'
                   or str(row.get('teacher_email') or '').lower()==email
                   or str(row.get('guardian_email') or '').lower()==email
-                  or str(row.get('student_email') or '').lower()==email)
+                  or str(row.get('student_email') or '').lower()==email
+                  or group_member)
+        if role=='student':
+            row.pop('group_students',None); row.pop('group_student_ids',None)
         if row.get('teaching_mode')=='private' and not is_party:
             row.pop('venue',None); row.pop('service_area',None)
         visible_lessons.append(row)
@@ -7760,9 +7913,15 @@ def tutoring_workspace():
             'transportation_enabled': settings.get('tutoring_transportation_enabled') is not False,
         },
         'applications': applications,
+        'teacher_profile': staff_by_email.get(email, {}) if role == 'teacher' else {},
+        'student_options': [{'id':str(row.get('_record_id') or row.get('id') or ''),'full_name':row.get('full_name') or 'Student','class_arm_name':row.get('class_arm_name') or row.get('level') or ''} for row in (parent_students if role == 'parent' else [])],
+        'subject_options': sorted(set(subjects), key=str.casefold),
+        'class_options': sorted(set(classes), key=str.casefold),
         'requests': requests,
         'lessons': visible_lessons,
         'payments': payments,
+        'payouts': payouts,
+        'reviews': reviews,
     })
 
 
@@ -7773,26 +7932,35 @@ def tutoring_application_create():
     if user.get('role')!='teacher': return jsonify(error='Only teachers may submit tutoring applications.'),403
     data=request.get_json(silent=True) or {}
     email=str(user.get('email') or '').strip().lower()
+    with db() as conn:
+        staff_row = conn.execute("SELECT data FROM records WHERE entity='StaffProfile' AND lower(json_extract(data,'$.email'))=? ORDER BY updated_date DESC LIMIT 1", (email,)).fetchone()
+    staff_profile = json.loads(staff_row['data']) if staff_row else {}
     subjects=[str(x).strip() for x in (data.get('subjects') or []) if str(x).strip()]
     classes=[str(x).strip() for x in (data.get('classes') or []) if str(x).strip()]
     modes=[str(x).strip() for x in (data.get('teaching_modes') or []) if str(x).strip()]
     if not subjects or not classes or not modes: return jsonify(error='Subjects, classes and teaching modes are required.'),400
+    availability_days=[str(day) for day in (data.get('availability_days') or []) if str(day) in ('Monday','Tuesday','Wednesday','Thursday','Friday','Saturday','Sunday')]
+    available_from=str(data.get('available_from') or '').strip(); available_to=str(data.get('available_to') or '').strip()
+    availability='; '.join([', '.join(availability_days), f'{available_from}–{available_to}' if available_from and available_to else '']).strip('; ')
     existing=next((row for row in _tutoring_records('TutorApplication') if str(row.get('teacher_email') or '').lower()==email),None)
     application={
         'teacher_id':str(user.get('id') or ''),
         'teacher_email':email,
-        'full_name':str(data.get('full_name') or user.get('full_name') or '').strip(),
-        'contact':str(data.get('contact') or '').strip(),
+        'full_name':str(staff_profile.get('full_name') or user.get('full_name') or data.get('full_name') or '').strip(),
+        'contact':str(staff_profile.get('phone') or data.get('contact') or '').strip(),
         'subjects':subjects,
         'classes':classes,
         'teaching_modes':[mode for mode in modes if mode in ('online','private')],
         'qualifications':str(data.get('qualifications') or '').strip(),
         'experience':str(data.get('experience') or '').strip(),
         'description':str(data.get('description') or '').strip(),
-        'availability':str(data.get('availability') or '').strip(),
+        'availability_days':[str(day) for day in (data.get('availability_days') or []) if str(day) in ('Monday','Tuesday','Wednesday','Thursday','Friday','Saturday','Sunday')],
+        'available_from':str(data.get('available_from') or '').strip(),
+        'available_to':str(data.get('available_to') or '').strip(),
+        'availability':availability or str(data.get('availability') or '').strip(),
         'lesson_duration':str(data.get('lesson_duration') or '').strip(),
         'service_area':str(data.get('service_area') or '').strip(),
-        'photo_url':str(data.get('photo_url') or '').strip(),
+        'photo_url':str(staff_profile.get('photo_url') or '').strip(),
         'status':'pending' if not existing else existing.get('status','pending'),
         'active':bool(existing.get('active',True)) if existing else True,
     }
@@ -7810,7 +7978,7 @@ def tutoring_application_create():
         row=_tutoring_insert('TutorApplication',application)
         action='tutoring_application_submitted'
     audit(user,action,'TutorApplication',row['id'],{'status':row['status']})
-    notify_roles(('admin','principal'),'tutoring','A tutoring application needs review',
+    _safe_tutoring_notification(notify_roles, ('admin','principal'),'tutoring','A tutoring application needs review',
                  f'{row.get("full_name") or email} submitted or updated a tutoring application.')
     return jsonify(row),200
 
@@ -7830,7 +7998,7 @@ def tutoring_application_update(rid):
     elif role=='teacher' and str(existing.get('teacher_email') or '').lower()==email:
         if existing.get('status')=='suspended': return jsonify(error='Your tutoring privileges are suspended.'),403
         patch=dict(existing)
-        for key in ('full_name','contact','subjects','classes','teaching_modes','qualifications','experience','description','availability','lesson_duration','service_area','photo_url'):
+        for key in ('full_name','contact','subjects','classes','teaching_modes','qualifications','experience','description','availability','availability_days','available_from','available_to','lesson_duration','service_area'):
             if key in data: patch[key]=data[key]
         critical_changed=(data.get('subjects') is not None and data.get('subjects') != existing.get('subjects')) or (data.get('classes') is not None and data.get('classes') != existing.get('classes')) or (data.get('qualifications') is not None and data.get('qualifications') != existing.get('qualifications'))
         if existing.get('status')=='approved' and critical_changed: patch['status']='pending'
@@ -7838,7 +8006,7 @@ def tutoring_application_update(rid):
         return jsonify(error='You do not have permission to update this tutoring application.'),403
     row=_tutoring_update(rid,'TutorApplication',patch)
     audit(user,'tutoring_application_status_updated','TutorApplication',rid,{'status':patch.get('status'),'active':patch.get('active')})
-    if role=='admin': notify_email(existing.get('teacher_email'),'tutoring','Tutoring application updated',f'Your tutoring application status is now {patch.get("status")}.')
+    if role=='admin': _safe_tutoring_notification(notify_email,existing.get('teacher_email'),'tutoring','Tutoring application updated',f'Your tutoring application status is now {patch.get("status")}.')
     return jsonify(row)
 
 
@@ -7846,7 +8014,7 @@ def tutoring_application_update(rid):
 @login_required
 def tutoring_request_create():
     user=current_user()
-    if user.get('role') not in ('parent','student'): return jsonify(error='Only parents or linked students may request tutoring.'),403
+    if user.get('role') != 'parent': return jsonify(error='A parent or authorised guardian must request tutoring for a student.'),403
     data=request.get_json(silent=True) or {}
     target_id=str(data.get('student_id') or '')
     linked=linked_students(user)
@@ -7854,14 +8022,35 @@ def tutoring_request_create():
     if not student: return jsonify(error='Choose a student linked to your account.'),400
     tutor=next((row for row in _tutoring_records('TutorApplication') if row['id']==str(data.get('tutor_application_id') or '') and row.get('status')=='approved' and row.get('active') is not False),None)
     if not tutor: return jsonify(error='Choose an approved and active tutor.'),400
+    requested_mode=str(data.get('teaching_mode') or '').strip()
+    if requested_mode not in (tutor.get('teaching_modes') or []):
+        return jsonify(error='This tutor does not offer the selected teaching mode.'),400
     requested_subject=str(data.get('subject') or '').strip()
     if requested_subject and requested_subject.lower() not in {str(subject).lower() for subject in (tutor.get('subjects') or [])}:
         return jsonify(error='Choose a subject offered by this tutor.'),400
+    student_class = str(student.get('class_arm_name') or student.get('class_arm') or student.get('level') or '').strip().casefold()
+    offered_classes = {str(value).strip().casefold() for value in (tutor.get('classes') or [])}
+    if offered_classes and student_class and student_class not in offered_classes and str(student.get('level') or '').strip().casefold() not in offered_classes:
+        return jsonify(error='This tutor does not offer tutoring for the selected student class.'),400
     settings=_tutoring_settings()
     if not settings.get('tutoring_enabled'): return jsonify(error='The tutoring marketplace is not currently enabled.'),403
+    requested_group_ids=[str(value) for value in (data.get('group_student_ids') or []) if str(value)]
+    if str(target_id) not in requested_group_ids: requested_group_ids.insert(0,target_id)
+    linked_by_id={str(row.get('_record_id') or row.get('id') or ''):row for row in linked}
+    if any(value not in linked_by_id for value in requested_group_ids):
+        return jsonify(error='Every group student must be linked to your parent account.'),403
+    for group_id in requested_group_ids:
+        group_student=linked_by_id[group_id]
+        group_class=str(group_student.get('class_arm_name') or group_student.get('class_arm') or group_student.get('level') or '').strip().casefold()
+        group_level=str(group_student.get('level') or '').strip().casefold()
+        if offered_classes and group_class and group_class not in offered_classes and group_level not in offered_classes:
+            return jsonify(error=f'This tutor does not offer tutoring for {group_student.get("full_name") or "one group student"} in the selected class.'),400
     request_row={
         'student_id':target_id,
+        'group_student_ids':requested_group_ids,
+        'group_students':[{'id':value,'full_name':linked_by_id[value].get('full_name') or 'Student','class_arm_name':linked_by_id[value].get('class_arm_name') or linked_by_id[value].get('level') or ''} for value in requested_group_ids],
         'student_name':student.get('full_name',''),
+        'student_class':str(student.get('class_arm_name') or student.get('class_arm') or student.get('level') or ''),
         'student_email':student.get('user_email') or student.get('student_email') or (user.get('email') if user.get('role')=='student' else ''),
         'guardian_email':student.get('guardian_email') or (user.get('email') if user.get('role')=='parent' else ''),
         'guardian_name':str(data.get('guardian_name') or user.get('full_name') or '').strip(),
@@ -7871,7 +8060,7 @@ def tutoring_request_create():
         'subject':str(data.get('subject') or '').strip(),
         'teaching_mode':str(data.get('teaching_mode') or '').strip(),
         'arrangement':str(data.get('arrangement') or 'individual').strip(),
-        'number_of_students':max(1,int(data.get('number_of_students') or 1)),
+        'number_of_students':1,
         'preferred_days':str(data.get('preferred_days') or '').strip(),
         'preferred_hours':str(data.get('preferred_hours') or '').strip(),
         'lesson_duration':str(data.get('lesson_duration') or tutor.get('lesson_duration') or '').strip(),
@@ -7883,9 +8072,15 @@ def tutoring_request_create():
     }
     if not request_row['subject']: return jsonify(error='Choose a requested subject.'),400
     if request_row['teaching_mode'] not in ('online','private'): return jsonify(error='Choose an online or private tutoring mode.'),400
+    if request_row['arrangement'] not in ('individual','group'): return jsonify(error='Choose individual or group tutoring.'),400
+    try: requested_count=max(1,int(data.get('number_of_students') or 1))
+    except (TypeError,ValueError): return jsonify(error='Enter a valid number of students.'),400
+    request_row['number_of_students']=1 if request_row['arrangement']=='individual' else len(requested_group_ids)
+    if request_row['arrangement']=='group' and request_row['number_of_students'] < 2: return jsonify(error='Select at least two linked students for group tutoring.'),400
+    if request_row['arrangement']=='individual': request_row['group_student_ids']=[target_id]; request_row['group_students']=[{'id':target_id,'full_name':student.get('full_name') or 'Student','class_arm_name':student.get('class_arm_name') or student.get('level') or ''}]
     row=_tutoring_insert('TutoringRequest',request_row)
     audit(user,'tutoring_request_created','TutoringRequest',row['id'],{'tutor':tutor.get('teacher_email'),'student_id':target_id})
-    notify_email(tutor.get('teacher_email'),'tutoring','New tutoring request',f'{row["student_name"]} requested {row["subject"]} tutoring.')
+    _safe_tutoring_notification(notify_email,tutor.get('teacher_email'),'tutoring','New tutoring request',f'{row["student_name"]} requested {row["subject"]} tutoring.')
     return jsonify(row),201
 
 
@@ -7902,23 +8097,52 @@ def tutoring_request_update(rid):
         elif action=='accept':
             existing['status']='accepted_for_quotation'
         elif action=='quotation':
-            teaching_fee=float(data.get('teaching_fee') or 0); transportation_fee=float(data.get('transportation_fee') or 0)
-            number_of_lessons=int(data.get('number_of_lessons') or 1)
-            if teaching_fee<0 or transportation_fee<0 or number_of_lessons<1: return jsonify(error='Invalid quotation values.'),400
+            try:
+                teaching_fee=float(data.get('teaching_fee') or 0); transportation_fee=float(data.get('transportation_fee') or 0)
+                number_of_lessons=int(data.get('number_of_lessons') or 1)
+            except (TypeError,ValueError): return jsonify(error='Enter valid quotation amounts and lesson count.'),400
+            if teaching_fee<=0 or transportation_fee<0 or number_of_lessons<1: return jsonify(error='Invalid quotation values.'),400
             settings=_tutoring_settings(); minimum=float(settings.get('tutoring_min_lesson_fee') or 0); maximum=float(settings.get('tutoring_max_lesson_fee') or 0)
             if existing.get('teaching_mode')!='private' and transportation_fee>0:
                 return jsonify(error='Transportation fees are only available for private/home tutoring.'),400
             if not settings.get('tutoring_transportation_enabled') and transportation_fee>0:
                 return jsonify(error='Transportation fees are disabled by the school.'),400
-            if minimum and teaching_fee<minimum: return jsonify(error=f'The teaching fee is below the configured minimum of {minimum}.'),400
-            if maximum and teaching_fee>maximum: return jsonify(error=f'The teaching fee exceeds the configured maximum of {maximum}.'),400
+            transport_cap=float(settings.get('tutoring_max_transport_fee') or 0)
+            if transport_cap>0 and transportation_fee>transport_cap:
+                return jsonify(error=f'The transportation fee exceeds the school limit of {transport_cap}.'),400
+            matching_rule=next((rule for rule in (settings.get('tutoring_price_rules') or [])
+                if str(rule.get('subject') or '').casefold()==str(existing.get('subject') or '').casefold()
+                and str(rule.get('class_name') or '').casefold()==str(existing.get('student_class') or '').casefold()
+                and str(rule.get('teaching_mode') or 'online')==str(existing.get('teaching_mode') or 'online')
+                and str(rule.get('arrangement') or 'individual')==str(existing.get('arrangement') or 'individual')
+                and (not rule.get('number_of_students') or int(rule.get('number_of_students') or 0)==int(existing.get('number_of_students') or 1))),None)
+            price_unit=str((matching_rule or {}).get('unit') or 'per_lesson')
+            if matching_rule:
+                pricing_type=str(matching_rule.get('pricing_type') or 'range')
+                if pricing_type=='fixed' and round(teaching_fee,2)!=round(float(matching_rule.get('fixed_fee') or 0),2):
+                    return jsonify(error=f'This tutoring service has a fixed fee of {float(matching_rule.get("fixed_fee") or 0):g} per {price_unit.replace("_"," ")}.'),400
+                if pricing_type=='minimum' and teaching_fee<float(matching_rule.get('min_fee') or 0):
+                    return jsonify(error='The proposed fee is below the Admin-approved minimum for this subject and class.'),400
+                if pricing_type=='range' and (teaching_fee<float(matching_rule.get('min_fee') or 0) or teaching_fee>float(matching_rule.get('max_fee') or 0)):
+                    return jsonify(error='The proposed fee is outside the Admin-approved range for this subject and class.'),400
+            else:
+                if minimum and teaching_fee<minimum: return jsonify(error=f'The teaching fee is below the configured minimum of {minimum}.'),400
+                if maximum and teaching_fee>maximum: return jsonify(error=f'The teaching fee exceeds the configured maximum of {maximum}.'),400
+            duration_text=str(data.get('lesson_duration') or existing.get('lesson_duration') or '')
+            duration_match=re.search(r'(\d+)',duration_text)
+            duration_minutes=int(duration_match.group(1)) if duration_match else 60
+            unit_multiplier=max(1,duration_minutes)/60 if price_unit=='per_hour' else 1
+            payment_arrangement=str(data.get('payment_arrangement') or 'package_upfront')
+            settlement_arrangement=str(data.get('settlement_arrangement') or 'package_completion')
+            if payment_arrangement not in ('per_lesson','package_upfront') or settlement_arrangement not in ('per_lesson_completion','package_completion'):
+                return jsonify(error='Choose a valid payment and teacher settlement arrangement.'),400
             existing['quotation']={
                 'subject':existing.get('subject'),'number_of_students':existing.get('number_of_students'),
                 'number_of_lessons':number_of_lessons,'lesson_duration':str(data.get('lesson_duration') or existing.get('lesson_duration') or ''),
                 'schedule':str(data.get('schedule') or '').strip(),'arrangement':existing.get('arrangement'),
-                'teaching_fee':teaching_fee,'transportation_fee':transportation_fee,
-                'total':round(teaching_fee*number_of_lessons+transportation_fee,2),
-                'payment_arrangement':str(data.get('payment_arrangement') or 'pay_before_lesson').strip(),
+                'teaching_fee':teaching_fee,'transportation_fee':transportation_fee,'price_unit':price_unit,
+                'total':round(teaching_fee*unit_multiplier*number_of_lessons+transportation_fee,2),
+                'payment_arrangement':payment_arrangement,'settlement_arrangement':settlement_arrangement,
             }
             existing['revision_count']=int(existing.get('revision_count') or 0)+1
             existing['status']='quotation_sent'
@@ -7927,9 +8151,11 @@ def tutoring_request_update(rid):
             existing['venue']=str(data.get('venue') or '').strip()
         else:
             return jsonify(error='Invalid tutoring request action.'),400
-    elif role=='parent' and (str(existing.get('guardian_email') or '').lower()==email or str(existing.get('student_id') or '') in {str(x.get('_record_id') or x.get('id') or '') for x in linked_students(user)}):
+    elif role=='parent' and (str(existing.get('guardian_email') or '').lower()==email and str(existing.get('student_id') or '') in {str(x.get('_record_id') or x.get('id') or '') for x in linked_students(user)}):
         if action=='accept_quotation' and existing.get('status')=='quotation_sent':
             existing['status']='accepted'; existing['accepted_at']=now()
+            settings=_tutoring_settings()
+            existing['commission_percent_snapshot']=float(settings.get('tutoring_default_commission_percent') or 0)
         elif action=='decline':
             existing['status']='declined_by_parent'; existing['parent_response']=str(data.get('message') or '').strip()
         else:
@@ -7941,7 +8167,7 @@ def tutoring_request_update(rid):
     row=_tutoring_update(rid,'TutoringRequest',existing)
     audit(user,'tutoring_request_updated','TutoringRequest',rid,{'action':action,'status':existing.get('status')})
     recipient=existing.get('teacher_email') if role=='parent' else (existing.get('guardian_email') or existing.get('student_email'))
-    if recipient: notify_email(recipient,'tutoring',f'Tutoring request {existing.get("status","updated").replace("_"," ")}',f'The tutoring request for {existing.get("student_name") or "the student"} was updated.')
+    if recipient: _safe_tutoring_notification(notify_email,recipient,'tutoring',f'Tutoring request {existing.get("status","updated").replace("_"," ")}',f'The tutoring request for {existing.get("student_name") or "the student"} was updated.')
     return jsonify(row)
 
 
@@ -7955,22 +8181,44 @@ def tutoring_payment_create():
     if not request_row: return jsonify(error='Tutoring request not found.'),404
     email=str(user.get('email') or '').lower()
     if role not in ('parent','bursar','admin'): return jsonify(error='Only a parent or authorised finance account may create tutoring payment records.'),403
-    if role=='parent' and str(request_row.get('guardian_email') or '').lower()!=email: return jsonify(error='This payment is not linked to your account.'),403
+    if role=='parent' and (str(request_row.get('guardian_email') or '').lower()!=email or str(request_row.get('student_id') or '') not in {str(x.get('_record_id') or x.get('id') or '') for x in linked_students(user)}): return jsonify(error='This payment is not linked to one of your children.'),403
     if request_row.get('status')!='accepted': return jsonify(error='The parent must accept the quotation before payment.'),400
     quotation=request_row.get('quotation') or {}
-    total=float(quotation.get('total') or 0)
-    settings=_tutoring_settings(); commission=float(settings.get('tutoring_default_commission_percent') or 0)
-    commission_amount=round(total*commission/100,2)
+    payment_arrangement=str(quotation.get('payment_arrangement') or 'package_upfront')
+    try: lesson_number=int(data.get('lesson_number') or 1)
+    except (TypeError,ValueError): return jsonify(error='Choose a valid lesson number.'),400
+    number_of_lessons=max(1,int(quotation.get('number_of_lessons') or 1))
+    if payment_arrangement=='per_lesson' and not 1 <= lesson_number <= number_of_lessons:
+        return jsonify(error='Choose a lesson number within the accepted package.'),400
+    if payment_arrangement!='per_lesson': lesson_number=0
+    existing_payment=next((row for row in _tutoring_records('TutoringPayment') if row.get('request_id')==request_id and int(row.get('lesson_number') or 0)==lesson_number and row.get('status') not in ('failed','declined','refunded')),None)
+    if existing_payment: return jsonify(existing_payment),200
+    duration_match=re.search(r'(\d+)',str(quotation.get('lesson_duration') or '60'))
+    duration_hours=(int(duration_match.group(1)) if duration_match else 60)/60
+    unit_multiplier=duration_hours if quotation.get('price_unit')=='per_hour' else 1
+    commission=float(request_row.get('commission_percent_snapshot', _tutoring_settings().get('tutoring_default_commission_percent') or 0))
+    commission_base=float(quotation.get('teaching_fee') or 0)*unit_multiplier*(1 if payment_arrangement=='per_lesson' else number_of_lessons)
+    total=(float(quotation.get('teaching_fee') or 0)*unit_multiplier + (float(quotation.get('transportation_fee') or 0) if lesson_number in (0,1) else 0)) if payment_arrangement=='per_lesson' else float(quotation.get('total') or 0)
+    commission_amount=round(commission_base*commission/100,2)
+    payment_method=str(data.get('payment_method') or 'bank_transfer').strip().lower()
+    receipt_uri=str(data.get('receipt_uri') or '').strip()
+    if payment_method in ('bank_transfer','manual','cash') and not receipt_uri:
+        return jsonify(error='Upload the payment receipt or proof before submitting a manual tutoring payment.'),400
+    if receipt_uri and not receipt_uri.startswith('/uploads/'):
+        return jsonify(error='The payment proof file reference is invalid.'),400
     payment={
         'request_id':request_id,'student_id':request_row.get('student_id'),'student_name':request_row.get('student_name'),
         'guardian_email':request_row.get('guardian_email'),'teacher_email':request_row.get('teacher_email'),'tutor_name':request_row.get('tutor_name'),
-        'subject':request_row.get('subject'),'amount':total,'commission_percent':commission,
+        'subject':request_row.get('subject'),'lesson_number':lesson_number,'payment_arrangement':payment_arrangement,'amount':total,'amount_required':total,'amount_paid':0,
+        'outstanding_amount':total,'commission_percent':commission,
         'commission_amount':commission_amount,'tutor_earnings':round(total-commission_amount,2),
-        'status':'pending','payment_method':str(data.get('payment_method') or 'bank_transfer').strip(),
-        'reference':str(data.get('reference') or '').strip(),
+        'status':'pending_verification','payment_method':payment_method,
+        'reference':str(data.get('reference') or '').strip(),'receipt_uri':receipt_uri,
+        'paid_on':str(data.get('paid_on') or '').strip(),'submitted_at':now(),
     }
     row=_tutoring_insert('TutoringPayment',payment)
-    audit(user,'tutoring_payment_created','TutoringPayment',row['id'],{'amount':total,'status':'pending'})
+    audit(user,'tutoring_payment_created','TutoringPayment',row['id'],{'amount':total,'status':'pending_verification'})
+    _safe_tutoring_notification(notify_roles,('bursar','admin'),'tutoring','Manual tutoring payment awaiting verification',f'{row.get("student_name") or "A student"} has a tutoring payment awaiting Bursary verification.')
     return jsonify(row),201
 
 
@@ -7978,27 +8226,137 @@ def tutoring_payment_create():
 @login_required
 def tutoring_payment_update(rid):
     user=current_user()
-    if user.get('role') not in ('bursar','admin','principal'): return jsonify(error='Only authorised finance or school-office accounts may reconcile tutoring payments.'),403
+    if user.get('role') not in ('bursar','admin'): return jsonify(error='Only Bursary or an authorised Admin may reconcile tutoring payments.'),403
     data=request.get_json(silent=True) or {}
     existing=next((row for row in _tutoring_records('TutoringPayment') if row['id']==rid),None)
     if not existing: return jsonify(error='Tutoring payment not found.'),404
     status=str(data.get('status') or '')
-    if status not in ('pending','paid','failed','refunded'): return jsonify(error='Invalid tutoring payment status.'),400
+    if status not in ('pending_verification','paid','partially_paid','failed','declined','refunded'):
+        return jsonify(error='Invalid tutoring payment status.'),400
+    if status in ('paid','partially_paid') and existing.get('status') in ('paid','refunded','failed','declined'):
+        return jsonify(error='This tutoring payment has already been reconciled and cannot be approved again.'),409
+    if status=='refunded' and existing.get('status')!='paid':
+        return jsonify(error='Only a successful tutoring payment can be recorded as refunded.'),409
+    if status in ('paid','partially_paid') and existing.get('payment_method') not in ('paystack','online') and not existing.get('receipt_uri'):
+        return jsonify(error='Manual payment cannot be approved without submitted payment proof.'),400
+    if status=='paid' and existing.get('payment_method') in ('paystack','online') and not existing.get('gateway_verified'):
+        return jsonify(error='Online tutoring payment must be verified by the payment provider.'),400
     existing['status']=status
-    existing['paid_at']=now() if status=='paid' else existing.get('paid_at','')
+    existing['paid_at']=now() if status in ('paid','partially_paid') else existing.get('paid_at','')
+    if status=='paid':
+        existing['amount_paid']=float(existing.get('amount_required') or existing.get('amount') or 0)
+    elif status=='refunded':
+        existing['refund_amount']=float(existing.get('amount_paid') or existing.get('amount') or 0)
+        existing['original_commission_amount']=existing.get('commission_amount',0)
+        existing['original_tutor_earnings']=existing.get('tutor_earnings',0)
+        existing['amount_paid']=0
+        existing['commission_amount']=0
+        existing['tutor_earnings']=0
+        existing['refunded_at']=now()
+    else:
+        existing['amount_paid']=float(data.get('amount_paid') or existing.get('amount_paid') or 0)
+    existing['outstanding_amount']=max(0,round(float(existing.get('amount_required') or existing.get('amount') or 0)-existing['amount_paid'],2))
+    existing['decision_note']=str(data.get('decision_note') or '').strip()[:1000]
     existing['reconciled_by']=str(user.get('email') or '')
     row=_tutoring_update(rid,'TutoringPayment',existing)
     audit(user,'tutoring_payment_updated','TutoringPayment',rid,{'status':status})
-    notify_email(existing.get('teacher_email'),'tutoring','Tutoring payment status updated',f'Tutoring payment status is now {status}.')
+    decision_text = f' Bursary note: {existing["decision_note"]}' if existing.get('decision_note') else ''
+    for recipient in {existing.get('guardian_email'), existing.get('teacher_email')} - {None, ''}:
+        _safe_tutoring_notification(notify_email,recipient,'tutoring','Tutoring payment status updated',f'Tutoring payment status is now {status}.{decision_text}')
     return jsonify(row)
+
+
+@app.post('/api/tutoring/reviews')
+@login_required
+def tutoring_review_create():
+    user=current_user(); data=request.get_json(silent=True) or {}
+    if user.get('role')!='parent': return jsonify(error='Only the parent or authorised guardian may review a tutor.'),403
+    request_id=str(data.get('request_id') or '')
+    request_row=next((row for row in _tutoring_records('TutoringRequest') if row.get('id')==request_id),None)
+    if not request_row: return jsonify(error='Tutoring booking not found.'),404
+    email=str(user.get('email') or '').lower()
+    linked_ids={str(row.get('_record_id') or row.get('id') or '') for row in linked_students(user)}
+    if str(request_row.get('guardian_email') or '').lower()!=email or str(request_row.get('student_id') or '') not in linked_ids:
+        return jsonify(error='You can only review tutoring arranged for your own child.'),403
+    lessons=[row for row in _tutoring_records('TutoringLesson') if row.get('request_id')==request_id]
+    if not lessons or not any(row.get('status')=='completed' and row.get('parent_confirmation')=='confirmed' for row in lessons):
+        return jsonify(error='A review is available only after a completed lesson has been confirmed.'),409
+    if any(row.get('request_id')==request_id and str(row.get('guardian_email') or '').lower()==email for row in _tutoring_records('TutoringReview')):
+        return jsonify(error='A review has already been submitted for this tutoring booking.'),409
+    ratings={}
+    for field in ('teaching_quality','punctuality','communication','overall_rating'):
+        try: value=int(data.get(field) or 0)
+        except (TypeError,ValueError): return jsonify(error='Ratings must be whole numbers from 1 to 5.'),400
+        if value<1 or value>5: return jsonify(error='Ratings must be whole numbers from 1 to 5.'),400
+        ratings[field]=value
+    review={**ratings,'request_id':request_id,'student_id':request_row.get('student_id'),'student_name':request_row.get('student_name'),'guardian_email':email,'teacher_email':request_row.get('teacher_email'),'tutor_name':request_row.get('tutor_name'),'subject':request_row.get('subject'),'comment':str(data.get('comment') or '').strip()[:2000],'created_at':now()}
+    row=_tutoring_insert('TutoringReview',review)
+    audit(user,'tutoring_review_submitted','TutoringReview',row['id'],{'request_id':request_id,'overall_rating':ratings['overall_rating']})
+    _safe_tutoring_notification(notify_roles,('admin','principal'),'tutoring','New tutor review received',f'A parent submitted a review for {request_row.get("tutor_name") or "a tutor"}.')
+    _safe_tutoring_notification(notify_email,request_row.get('teacher_email'),'tutoring','Parent tutoring review received','A parent submitted feedback on a completed tutoring booking.')
+    return jsonify(row),201
+
+
+@app.post('/api/tutoring/payouts')
+@login_required
+def tutoring_payout_create():
+    user=current_user()
+    if user.get('role') not in ('bursar','admin'):
+        return jsonify(error='Only Bursary or an authorised Admin may record teacher payouts.'),403
+    data=request.get_json(silent=True) or {}
+    teacher_email=str(data.get('teacher_email') or '').strip().lower()
+    try: amount=round(float(data.get('amount') or 0),2)
+    except (TypeError,ValueError): return jsonify(error='Enter a valid payout amount.'),400
+    if not teacher_email or amount<=0: return jsonify(error='Choose a teacher and enter a positive payout amount.'),400
+    payments=[row for row in _tutoring_records('TutoringPayment') if str(row.get('teacher_email') or '').lower()==teacher_email and row.get('status')=='paid']
+    lessons=_tutoring_records('TutoringLesson')
+    requests_by_id={row['id']:row for row in _tutoring_records('TutoringRequest')}
+    eligible=0.0
+    for payment in payments:
+        request_row=requests_by_id.get(str(payment.get('request_id') or ''),{})
+        quotation=request_row.get('quotation') or {}
+        related=[lesson for lesson in lessons if lesson.get('request_id')==payment.get('request_id')]
+        completed=[lesson for lesson in related if lesson.get('status')=='completed' and lesson.get('parent_confirmation')=='confirmed']
+        total_lessons=max(1,int(quotation.get('number_of_lessons') or len(related) or 1))
+        share=float(payment.get('tutor_earnings') or 0)
+        if payment.get('payment_arrangement')=='per_lesson' and quotation.get('settlement_arrangement')=='per_lesson_completion':
+            paid_lesson_number=int(payment.get('lesson_number') or 0)
+            if any(lesson.get('lesson_number')==paid_lesson_number and lesson.get('status')=='completed' and lesson.get('parent_confirmation')=='confirmed' for lesson in related):
+                eligible += share
+        elif payment.get('payment_arrangement')=='per_lesson' and related and len(completed)>=total_lessons:
+            eligible += share
+        elif quotation.get('settlement_arrangement')=='per_lesson_completion':
+            eligible += share * min(len(completed),total_lessons)/total_lessons
+        elif related and len(completed)>=total_lessons:
+            eligible += share
+    previous=sum(float(row.get('amount') or 0) for row in _tutoring_records('TutoringPayout') if str(row.get('teacher_email') or '').lower()==teacher_email)
+    outstanding=max(0,round(eligible-previous,2))
+    if amount>outstanding:
+        return jsonify(error=f"The payout exceeds the teacher eligible outstanding earnings of {outstanding:.2f}."),409
+    profile=next((row for row in _tutoring_records('StaffProfile') if str(row.get('email') or '').lower()==teacher_email),{})
+    payout={
+        'teacher_email':teacher_email,'teacher_name':profile.get('full_name') or data.get('teacher_name') or teacher_email,
+        'amount':amount,'paid_on':str(data.get('paid_on') or now())[:10],
+        'payment_method':str(data.get('payment_method') or 'bank_transfer').strip(),
+        'reference':str(data.get('reference') or '').strip(),
+        'earnings_period':str(data.get('earnings_period') or '').strip(),
+        'processed_by':str(user.get('email') or ''),'processed_at':now(),
+    }
+    if not payout['reference']: return jsonify(error='Enter the payout transaction reference.'),400
+    if any(str(row.get('reference') or '').lower()==payout['reference'].lower() for row in _tutoring_records('TutoringPayout')):
+        return jsonify(error='This payout reference has already been recorded.'),409
+    row=_tutoring_insert('TutoringPayout',payout)
+    audit(user,'tutoring_teacher_payout_recorded','TutoringPayout',row['id'],{'teacher_email':teacher_email,'amount':amount})
+    _safe_tutoring_notification(notify_email,teacher_email,'tutoring','Tutoring payout recorded',f'A tutoring payout of {amount:.2f} has been recorded. Reference: {payout["reference"]}.')
+    return jsonify(row),201
 
 
 @app.post('/api/tutoring/lessons')
 @login_required
 def tutoring_lesson_create():
     user=current_user(); data=request.get_json(silent=True) or {}; role=user.get('role')
-    if role not in ('teacher','admin','principal'):
-        return jsonify(error='Only the tutor or authorised school-office account may schedule tutoring lessons.'),403
+    if role not in ('teacher','admin'):
+        return jsonify(error='Only the assigned tutor or an authorised Admin may schedule tutoring lessons.'),403
     request_id=str(data.get('request_id') or '')
     request_row=next((row for row in _tutoring_records('TutoringRequest') if row['id']==request_id),None)
     if not request_row: return jsonify(error='Tutoring request not found.'),404
@@ -8012,7 +8370,7 @@ def tutoring_lesson_create():
         'student_email':request_row.get('student_email'),'guardian_email':request_row.get('guardian_email'),
         'teacher_email':request_row.get('teacher_email'),'tutor_name':request_row.get('tutor_name'),
         'subject':request_row.get('subject'),'teaching_mode':request_row.get('teaching_mode'),
-        'arrangement':request_row.get('arrangement'),'date':str(data.get('date') or '').strip(),
+        'arrangement':request_row.get('arrangement'),'group_student_ids':request_row.get('group_student_ids') or [request_row.get('student_id')],'group_students':request_row.get('group_students') or [],'date':str(data.get('date') or '').strip(),
         'time':str(data.get('time') or '').strip(),'duration':str(data.get('duration') or request_row.get('lesson_duration') or '').strip(),
         'meeting_link':str(data.get('meeting_link') or '').strip(),
         'venue':str(data.get('venue') or request_row.get('venue') or '').strip(),
@@ -8021,11 +8379,21 @@ def tutoring_lesson_create():
     if not lesson['date'] or not lesson['time']: return jsonify(error='Choose a lesson date and time.'),400
     if lesson['teaching_mode']=='online' and not lesson['meeting_link']: return jsonify(error='Add a meeting link for an online lesson.'),400
     if lesson['teaching_mode']=='private' and not lesson['venue']: return jsonify(error='Add an agreed venue for a private lesson.'),400
-    payment=next((row for row in _tutoring_records('TutoringPayment') if row.get('request_id')==request_id),None)
-    lesson['payment_status']=payment.get('status','pending') if payment else 'pending'
+    quotation=request_row.get('quotation') or {}
+    try: lesson_number=int(data.get('lesson_number') or 1)
+    except (TypeError,ValueError): return jsonify(error='Choose a valid lesson number.'),400
+    if not 1 <= lesson_number <= max(1,int(quotation.get('number_of_lessons') or 1)): return jsonify(error='Lesson number is outside the accepted package.'),400
+    per_lesson=str(quotation.get('payment_arrangement') or 'package_upfront')=='per_lesson'
+    payment=next((row for row in _tutoring_records('TutoringPayment') if row.get('request_id')==request_id and row.get('status')=='paid' and (int(row.get('lesson_number') or 0)==lesson_number if per_lesson else int(row.get('lesson_number') or 0)==0)),None)
+    if not payment: return jsonify(error='A verified successful payment is required before scheduling this lesson.'),409
+    if any(row.get('request_id')==request_id and int(row.get('lesson_number') or 0)==lesson_number for row in _tutoring_records('TutoringLesson')):
+        return jsonify(error='This lesson number has already been scheduled.'),409
+    lesson['lesson_number']=lesson_number
+    lesson['payment_status']='paid'
     row=_tutoring_insert('TutoringLesson',lesson)
     audit(user,'tutoring_lesson_scheduled','TutoringLesson',row['id'],{'request_id':request_id,'date':lesson['date'],'time':lesson['time']})
-    notify_email(request_row.get('guardian_email') or request_row.get('student_email'),'tutoring','Tutoring lesson scheduled',
+    for recipient in {request_row.get('guardian_email'),request_row.get('student_email')} - {None, ''}:
+        _safe_tutoring_notification(notify_email,recipient,'tutoring','Tutoring lesson scheduled',
                  f'A {lesson["subject"]} tutoring lesson was scheduled for {lesson["date"]} at {lesson["time"]}.')
     return jsonify(row),201
 
@@ -8037,15 +8405,53 @@ def tutoring_lesson_update(rid):
     existing=next((row for row in _tutoring_records('TutoringLesson') if row['id']==rid),None)
     if not existing: return jsonify(error='Tutoring lesson not found.'),404
     email=str(user.get('email') or '').lower()
-    if role!='admin' and role!='principal' and str(existing.get('teacher_email') or '').lower()!=email:
-        return jsonify(error='You may update only your tutoring lessons.'),403
-    status=str(data.get('status') or existing.get('status') or 'scheduled')
-    if status not in ('scheduled','completed','cancelled','rescheduled'): return jsonify(error='Invalid lesson status.'),400
-    existing['status']=status
-    for key in ('date','time','duration','meeting_link','venue'):
-        if key in data: existing[key]=str(data[key]).strip()
+    if role=='parent':
+        linked_ids={str(x.get('_record_id') or x.get('id') or '') for x in linked_students(user)}
+        if (str(existing.get('student_id') or '') not in linked_ids and not linked_ids.intersection(set(map(str,existing.get('group_student_ids') or [])))) or str(existing.get('guardian_email') or '').lower()!=email:
+            return jsonify(error='This lesson does not belong to one of your children.'),403
+        action=str(data.get('action') or '')
+        if action in ('request_cancellation','request_reschedule'):
+            if existing.get('status')!='scheduled': return jsonify(error='Only scheduled lessons can be cancelled or rescheduled.'),409
+            existing['status']='cancellation_requested' if action=='request_cancellation' else 'reschedule_requested'
+            existing['parent_request_note']=str(data.get('message') or '').strip()[:1500]
+            existing['parent_requested_at']=now()
+        elif existing.get('status')=='completed' and action=='confirm_completion':
+            existing['parent_confirmation']='confirmed'; existing['parent_confirmed_at']=now()
+        elif existing.get('status')=='completed' and action=='report_problem':
+            existing['parent_confirmation']='disputed'; existing['parent_dispute_note']=str(data.get('message') or '').strip()[:1500]
+            existing['disputed_at']=now()
+        else:
+            return jsonify(error='Choose a valid lesson action. Completed lessons can be confirmed or disputed; scheduled lessons can be cancelled or rescheduled.'),400
+    elif role=='teacher' and str(existing.get('teacher_email') or '').lower()==email:
+        status=str(data.get('status') or existing.get('status') or 'scheduled')
+        if status not in ('completed','cancelled','rescheduled'):
+            return jsonify(error='Teachers may mark lessons completed, cancelled or rescheduled.'),400
+        if existing.get('status')=='completed' and status!='completed':
+            return jsonify(error='A completed lesson cannot be reopened by the tutor. Contact the school office if a correction is needed.'),409
+        existing['status']=status
+        for key in ('date','time','duration','meeting_link','venue','attendance','lesson_report'):
+            if key in data: existing[key]=str(data[key]).strip()
+        if status=='completed': existing['teacher_completed_at']=now()
+    elif role=='admin':
+        status=str(data.get('status') or existing.get('status') or 'scheduled')
+        if status not in ('scheduled','completed','cancelled','rescheduled'):
+            return jsonify(error='Invalid lesson status.'),400
+        existing['status']=status
+        for key in ('date','time','duration','meeting_link','venue'):
+            if key in data: existing[key]=str(data[key]).strip()
+    else:
+        return jsonify(error='You do not have permission to update this tutoring lesson.'),403
     row=_tutoring_update(rid,'TutoringLesson',existing)
-    audit(user,'tutoring_lesson_updated','TutoringLesson',rid,{'status':status})
+    audit(user,'tutoring_lesson_updated','TutoringLesson',rid,{'status':existing.get('status'),'parent_confirmation':existing.get('parent_confirmation')})
+    if role=='teacher' and existing.get('status')=='completed':
+        _safe_tutoring_notification(notify_email,existing.get('guardian_email'),'tutoring','Tutoring lesson completed','The tutor marked a lesson completed. Please confirm the lesson or report a problem in your Parent portal.')
+    if role=='teacher' and existing.get('status') in ('cancelled','rescheduled'):
+        _safe_tutoring_notification(notify_email,existing.get('guardian_email'),'tutoring','Tutoring lesson updated',f'The tutor updated the lesson status to {existing.get("status")}.')
+    if role=='parent' and existing.get('status') in ('cancellation_requested','reschedule_requested'):
+        _safe_tutoring_notification(notify_email,existing.get('teacher_email'),'tutoring','Tutoring lesson change requested',f'The parent requested {existing.get("status").replace("_"," ")}.')
+        _safe_tutoring_notification(notify_roles,('admin','principal'),'tutoring','Tutoring lesson change requested','A parent requested a tutoring lesson cancellation or reschedule.')
+    if role=='parent' and existing.get('parent_confirmation')=='disputed':
+        _safe_tutoring_notification(notify_roles,('admin','principal'),'tutoring','Tutoring lesson dispute reported',f'A parent reported a problem with a completed {existing.get("subject") or "tutoring"} lesson.')
     return jsonify(row)
 
 

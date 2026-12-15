@@ -15,6 +15,7 @@ const CATEGORIES = [
   ['admissions', 'Admissions', 'Admission and examination schedule updates'],
   ['approvals', 'Approvals', 'Requests awaiting your approval and decisions on requests you submitted'],
   ['operations', 'School operations', 'Important account and school-operation changes'],
+  ['tutoring', 'Tutoring', 'Tutor applications, requests, quotations, lessons, payments and payouts'],
 ];
 
 function decodeApplicationKey(value) {
