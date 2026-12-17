@@ -3,8 +3,10 @@ import io
 import os
 import re
 import tempfile
+import threading
 import unittest
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from datetime import datetime, timedelta
 from types import SimpleNamespace
@@ -1710,6 +1712,531 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(response.get_json()['photo_url'],'/uploads/teacher-photo.jpg')
         self.assertIn('tutoring',app.NOTIFICATION_CATEGORIES)
 
+    def test_tutor_resubmission_after_more_information_returns_to_review_queue(self):
+        teacher_email='tutor-resubmit@school.test'
+        self.add_account(teacher_email,'teacher')
+        with app.db() as conn:
+            application_id=self.add_record(conn,'TutorApplication',{
+                'teacher_email':teacher_email,'full_name':'Tutor','subjects':['Mathematics'],
+                'classes':['JSS 1A'],'teaching_modes':['online'],'qualifications':'B.Ed',
+                'status':'more_information','active':True,
+            })
+        self.client.post('/api/auth/logout')
+        self.login(teacher_email,self.password)
+        response=self.client.post('/api/tutoring/applications',json={
+            'subjects':['Mathematics'],'classes':['JSS 1A'],'teaching_modes':['online'],
+            'qualifications':'B.Ed','experience':'5 years',
+        })
+        self.assertEqual(response.status_code,200,response.get_json())
+        self.assertEqual(response.get_json()['id'],application_id)
+        self.assertEqual(response.get_json()['status'],'pending')
+
+    def test_student_can_request_and_accept_tutoring_for_linked_record(self):
+        student_email='learner-tutoring@school.test'
+        self.add_account(student_email,'student')
+        with app.db() as conn:
+            self.add_record(conn,'SchoolSettings',{'tutoring_enabled':True,'tutoring_default_commission_percent':10})
+            student_id=self.add_record(conn,'Student',{
+                'full_name':'Learner','student_email':student_email,'guardian_email':'guardian@school.test',
+                'class_arm_name':'JSS 1A','level':'JSS 1',
+            })
+            self.add_record(conn,'TutorApplication',{
+                'teacher_email':'tutor@school.test','full_name':'Tutor','subjects':['Mathematics'],
+                'classes':['JSS 1A'],'teaching_modes':['online'],'status':'approved','active':True,
+            })
+        self.client.post('/api/auth/logout')
+        self.login(student_email,self.password)
+        response=self.client.post('/api/tutoring/requests',json={
+            'student_id':student_id,'tutor_application_id':app._tutoring_records('TutorApplication')[0]['id'],
+            'subject':'Mathematics','teaching_mode':'online','arrangement':'individual',
+        })
+        self.assertEqual(response.status_code,201,response.get_json())
+        request_record=response.get_json()
+        self.assertEqual(request_record['guardian_email'],'guardian@school.test')
+        app._tutoring_update(request_record['id'],'TutoringRequest',{
+            **request_record,'status':'quotation_sent',
+            'quotation':{'total':1000,'teaching_fee':1000,'number_of_lessons':1},
+        })
+        accepted=self.client.patch(f"/api/tutoring/requests/{request_record['id']}",json={'action':'accept_quotation'})
+        self.assertEqual(accepted.status_code,200,accepted.get_json())
+        self.assertEqual(accepted.get_json()['status'],'accepted')
+
+    def test_end_to_end_tutoring_journey_from_application_to_payout(self):
+        teacher_email='journey-tutor@school.test'
+        parent_email='journey-parent@school.test'
+        student_email='journey-student@school.test'
+        bursar_email='journey-bursar@school.test'
+        self.add_account(teacher_email,'teacher')
+        self.add_account(parent_email,'parent')
+        self.add_account(student_email,'student')
+        self.add_account(bursar_email,'bursar')
+        with app.db() as conn:
+            self.add_record(conn,'SchoolSettings',{
+                'tutoring_enabled':True,'tutoring_default_commission_percent':10,
+                'tutoring_min_lesson_fee':500,'tutoring_max_lesson_fee':5000,
+            })
+            student_id=self.add_record(conn,'Student',{
+                'full_name':'Journey Learner','student_email':student_email,
+                'guardian_email':parent_email,'class_arm_name':'JSS 1A','level':'JSS 1',
+            })
+
+        self.client.post('/api/auth/logout')
+        self.login(teacher_email,self.password)
+        application_response=self.client.post('/api/tutoring/applications',json={
+            'subjects':['Mathematics'],'classes':['JSS 1A'],'teaching_modes':['online'],
+            'qualifications':'B.Ed Mathematics','experience':'4 years',
+            'description':'Patient, structured tutoring','lesson_duration':'60 minutes',
+        })
+        self.assertEqual(application_response.status_code,200,application_response.get_json())
+        application=application_response.get_json()
+        self.assertEqual(application['status'],'pending')
+
+        self.client.post('/api/auth/logout')
+        self.login()
+        admin_workspace=self.client.get('/api/tutoring/workspace').get_json()
+        self.assertTrue(any(row['id']==application['id'] for row in admin_workspace['applications']))
+        approved=self.client.patch(
+            f"/api/tutoring/applications/{application['id']}",
+            json={'status':'approved'},
+        )
+        self.assertEqual(approved.status_code,200,approved.get_json())
+        self.assertEqual(approved.get_json()['status'],'approved')
+
+        self.client.post('/api/auth/logout')
+        self.login(parent_email,self.password)
+        parent_workspace=self.client.get('/api/tutoring/workspace').get_json()
+        self.assertEqual(parent_workspace['student_options'][0]['id'],student_id)
+        self.assertTrue(any(row['id']==application['id'] for row in parent_workspace['applications']))
+        parent_request=self.client.post('/api/tutoring/requests',json={
+            'student_id':student_id,'tutor_application_id':application['id'],
+            'subject':'Mathematics','teaching_mode':'online','arrangement':'individual',
+            'lesson_duration':'60 minutes','preferred_days':'Monday',
+            'preferred_hours':'15:00–17:00',
+        })
+        self.assertEqual(parent_request.status_code,201,parent_request.get_json())
+        parent_request_record=parent_request.get_json()
+
+        self.client.post('/api/auth/logout')
+        self.login(teacher_email,self.password)
+        teacher_workspace=self.client.get('/api/tutoring/workspace').get_json()
+        self.assertTrue(any(row['id']==parent_request_record['id'] for row in teacher_workspace['requests']))
+        quotation=self.client.patch(
+            f"/api/tutoring/requests/{parent_request_record['id']}",
+            json={
+                'action':'quotation','teaching_fee':1200,'number_of_lessons':1,
+                'lesson_duration':'60 minutes','payment_arrangement':'package_upfront',
+                'settlement_arrangement':'package_completion',
+            },
+        )
+        self.assertEqual(quotation.status_code,200,quotation.get_json())
+        self.assertEqual(quotation.get_json()['status'],'quotation_sent')
+
+        self.client.post('/api/auth/logout')
+        self.login(parent_email,self.password)
+        parent_quote=self.client.patch(
+            f"/api/tutoring/requests/{parent_request_record['id']}",
+            json={'action':'accept_quotation'},
+        )
+        self.assertEqual(parent_quote.status_code,200,parent_quote.get_json())
+        self.assertEqual(parent_quote.get_json()['status'],'accepted')
+        parent_payment=self.client.post('/api/tutoring/payments',json={
+            'request_id':parent_request_record['id'],'payment_method':'bank_transfer',
+            'receipt_uri':'/uploads/journey-parent-receipt.pdf','reference':'JOURNEY-PARENT-TRANSFER',
+        })
+        self.assertEqual(parent_payment.status_code,201,parent_payment.get_json())
+
+        self.client.post('/api/auth/logout')
+        self.login(bursar_email,self.password)
+        bursary_workspace=self.client.get('/api/tutoring/workspace').get_json()
+        self.assertEqual(bursary_workspace['payments'][0]['status'],'pending_verification')
+        paid_parent=self.client.patch(
+            f"/api/tutoring/payments/{parent_payment.get_json()['id']}",
+            json={'status':'paid'},
+        )
+        self.assertEqual(paid_parent.status_code,200,paid_parent.get_json())
+        self.assertEqual(paid_parent.get_json()['status'],'paid')
+
+        self.client.post('/api/auth/logout')
+        self.login(teacher_email,self.password)
+        lesson_date=(datetime.now(app.SCHOOL_TIMEZONE).date()+timedelta(days=1)).isoformat()
+        scheduled=self.client.post('/api/tutoring/lessons',json={
+            'request_id':parent_request_record['id'],'lesson_number':1,
+            'date':lesson_date,'time':'15:00',
+            'meeting_link':'https://meet.example.test/journey-parent',
+        })
+        self.assertEqual(scheduled.status_code,201,scheduled.get_json())
+        parent_lesson=scheduled.get_json()
+        self.client.post('/api/auth/logout')
+        self.login(parent_email,self.password)
+        reschedule_request=self.client.patch(
+            f"/api/tutoring/lessons/{parent_lesson['id']}",
+            json={'action':'request_reschedule','message':'Please move to 16:00.'},
+        )
+        self.assertEqual(reschedule_request.status_code,200,reschedule_request.get_json())
+        self.assertEqual(reschedule_request.get_json()['status'],'reschedule_requested')
+        self.client.post('/api/auth/logout')
+        self.login()
+        admin_lesson_queue=self.client.get('/api/tutoring/workspace').get_json()
+        self.assertTrue(any(row['id']==parent_lesson['id'] for row in admin_lesson_queue['lessons']))
+        resolved_reschedule=self.client.patch(
+            f"/api/tutoring/lessons/{parent_lesson['id']}",
+            json={
+                'action':'resolve_reschedule','resolution':'approved',
+                'date':(datetime.now(app.SCHOOL_TIMEZONE).date()+timedelta(days=2)).isoformat(),
+                'time':'16:00',
+            },
+        )
+        self.assertEqual(resolved_reschedule.status_code,200,resolved_reschedule.get_json())
+        self.assertEqual(resolved_reschedule.get_json()['status'],'rescheduled')
+        self.client.post('/api/auth/logout')
+        self.login(teacher_email,self.password)
+        completed=self.client.patch(
+            f"/api/tutoring/lessons/{parent_lesson['id']}",
+            json={'status':'completed','attendance':'present','lesson_report':'Covered fractions.'},
+        )
+        self.assertEqual(completed.status_code,200,completed.get_json())
+
+        self.client.post('/api/auth/logout')
+        self.login(parent_email,self.password)
+        parent_timetable=self.client.get('/api/tutoring/workspace').get_json()
+        self.assertTrue(any(row['id']==parent_lesson['id'] for row in parent_timetable['lessons']))
+        confirmed=self.client.patch(
+            f"/api/tutoring/lessons/{parent_lesson['id']}",
+            json={'action':'report_problem','message':'Please review this lesson.'},
+        )
+        self.assertEqual(confirmed.status_code,200,confirmed.get_json())
+        self.assertEqual(confirmed.get_json()['parent_confirmation'],'disputed')
+        self.client.post('/api/auth/logout')
+        self.login()
+        resolved_dispute=self.client.patch(
+            f"/api/tutoring/lessons/{parent_lesson['id']}",
+            json={'action':'resolve_dispute','resolution':'confirmed'},
+        )
+        self.assertEqual(resolved_dispute.status_code,200,resolved_dispute.get_json())
+        self.assertEqual(resolved_dispute.get_json()['parent_confirmation'],'confirmed')
+        self.client.post('/api/auth/logout')
+        self.login(parent_email,self.password)
+        review=self.client.post('/api/tutoring/reviews',json={
+            'request_id':parent_request_record['id'],'teaching_quality':5,
+            'punctuality':5,'communication':4,'overall_rating':5,
+            'comment':'Clear and helpful.',
+        })
+        self.assertEqual(review.status_code,201,review.get_json())
+
+        self.client.post('/api/auth/logout')
+        self.login(student_email,self.password)
+        student_workspace=self.client.get('/api/tutoring/workspace').get_json()
+        self.assertTrue(any(row['id']==application['id'] for row in student_workspace['applications']))
+        student_request=self.client.post('/api/tutoring/requests',json={
+            'student_id':student_id,'tutor_application_id':application['id'],
+            'subject':'Mathematics','teaching_mode':'online','arrangement':'individual',
+            'lesson_duration':'60 minutes',
+        })
+        self.assertEqual(student_request.status_code,201,student_request.get_json())
+        student_request_record=student_request.get_json()
+
+        self.client.post('/api/auth/logout')
+        self.login(teacher_email,self.password)
+        student_quotation=self.client.patch(
+            f"/api/tutoring/requests/{student_request_record['id']}",
+            json={
+                'action':'quotation','teaching_fee':1500,'number_of_lessons':1,
+                'lesson_duration':'60 minutes','payment_arrangement':'package_upfront',
+                'settlement_arrangement':'package_completion',
+            },
+        )
+        self.assertEqual(student_quotation.status_code,200,student_quotation.get_json())
+
+        self.client.post('/api/auth/logout')
+        self.login(student_email,self.password)
+        accepted_student_quote=self.client.patch(
+            f"/api/tutoring/requests/{student_request_record['id']}",
+            json={'action':'accept_quotation'},
+        )
+        self.assertEqual(accepted_student_quote.status_code,200,accepted_student_quote.get_json())
+        student_payment=self.client.post('/api/tutoring/payments',json={
+            'request_id':student_request_record['id'],'payment_method':'bank_transfer',
+            'receipt_uri':'/uploads/journey-student-receipt.pdf','reference':'JOURNEY-STUDENT-TRANSFER',
+        })
+        self.assertEqual(student_payment.status_code,201,student_payment.get_json())
+
+        self.client.post('/api/auth/logout')
+        self.login(bursar_email,self.password)
+        paid_student=self.client.patch(
+            f"/api/tutoring/payments/{student_payment.get_json()['id']}",
+            json={'status':'paid'},
+        )
+        self.assertEqual(paid_student.status_code,200,paid_student.get_json())
+        self.client.post('/api/auth/logout')
+        self.login(teacher_email,self.password)
+        student_lesson_response=self.client.post('/api/tutoring/lessons',json={
+            'request_id':student_request_record['id'],'lesson_number':1,
+            'date':lesson_date,'time':'17:00',
+            'meeting_link':'https://meet.example.test/journey-student',
+        })
+        self.assertEqual(student_lesson_response.status_code,201,student_lesson_response.get_json())
+        student_lesson=student_lesson_response.get_json()
+        self.client.post('/api/auth/logout')
+        self.login(student_email,self.password)
+        student_cancellation=self.client.patch(
+            f"/api/tutoring/lessons/{student_lesson['id']}",
+            json={'action':'request_cancellation','message':'Testing cancellation workflow.'},
+        )
+        self.assertEqual(student_cancellation.status_code,200,student_cancellation.get_json())
+        self.assertEqual(student_cancellation.get_json()['status'],'cancellation_requested')
+        self.client.post('/api/auth/logout')
+        self.login()
+        rejected_cancellation=self.client.patch(
+            f"/api/tutoring/lessons/{student_lesson['id']}",
+            json={'action':'resolve_cancellation','resolution':'rejected'},
+        )
+        self.assertEqual(rejected_cancellation.status_code,200,rejected_cancellation.get_json())
+        self.assertEqual(rejected_cancellation.get_json()['status'],'scheduled')
+        self.client.post('/api/auth/logout')
+        self.login(teacher_email,self.password)
+        student_completed=self.client.patch(
+            f"/api/tutoring/lessons/{student_lesson['id']}",
+            json={'status':'completed','attendance':'present'},
+        )
+        self.assertEqual(student_completed.status_code,200,student_completed.get_json())
+        self.client.post('/api/auth/logout')
+        self.login(student_email,self.password)
+        student_confirmed=self.client.patch(
+            f"/api/tutoring/lessons/{student_lesson['id']}",
+            json={'action':'confirm_completion'},
+        )
+        self.assertEqual(student_confirmed.status_code,200,student_confirmed.get_json())
+        self.assertEqual(student_confirmed.get_json()['parent_confirmation'],'confirmed')
+        student_review=self.client.post('/api/tutoring/reviews',json={
+            'request_id':student_request_record['id'],'teaching_quality':4,
+            'punctuality':5,'communication':5,'overall_rating':5,
+        })
+        self.assertEqual(student_review.status_code,201,student_review.get_json())
+        self.client.post('/api/auth/logout')
+        self.login(bursar_email,self.password)
+        payout=self.client.post('/api/tutoring/payouts',json={
+            'teacher_email':teacher_email,'amount':1080,'reference':'JOURNEY-TUTOR-PAYOUT',
+            'paid_on':datetime.now(app.SCHOOL_TIMEZONE).date().isoformat(),
+        })
+        self.assertEqual(payout.status_code,201,payout.get_json())
+        report=self.client.get(
+            '/api/tutoring/finance-report?teacher_email='+teacher_email,
+        )
+        self.assertEqual(report.status_code,200,report.get_json())
+        report_data=report.get_json()
+        self.assertEqual(report_data['summary']['gross_collected'],2700)
+        self.assertEqual(report_data['summary']['commission_earned'],270)
+        self.assertEqual(report_data['summary']['teacher_earnings_accrued'],2430)
+        self.assertEqual(report_data['summary']['payouts_recorded'],1080)
+        self.assertEqual(report_data['summary']['outstanding_earnings'],1350)
+
+    def test_tutoring_lesson_requires_valid_future_schedule_and_blocks_teacher_overlap(self):
+        teacher_email='tutor-schedule@school.test'
+        self.add_account(teacher_email,'teacher')
+        lesson_date=(datetime.now().date()+timedelta(days=1)).isoformat()
+        request_ids=[]
+        with app.db() as conn:
+            for index in range(2):
+                request_id=self.add_record(conn,'TutoringRequest',{
+                    'teacher_email':teacher_email,'tutor_name':'Tutor','student_id':f'student-{index}',
+                    'student_name':f'Learner {index}','subject':'Mathematics','teaching_mode':'online',
+                    'status':'accepted','lesson_duration':'60 minutes',
+                    'quotation':{'number_of_lessons':1,'payment_arrangement':'package_upfront'},
+                })
+                request_ids.append(request_id)
+                self.add_record(conn,'TutoringPayment',{
+                    'request_id':request_id,'lesson_number':0,'status':'paid',
+                })
+        self.client.post('/api/auth/logout')
+        self.login(teacher_email,self.password)
+        invalid=self.client.post('/api/tutoring/lessons',json={
+            'request_id':request_ids[0],'lesson_number':1,'date':lesson_date,
+            'time':'15:00','meeting_link':'not-a-link',
+        })
+        self.assertEqual(invalid.status_code,400,invalid.get_json())
+        first=self.client.post('/api/tutoring/lessons',json={
+            'request_id':request_ids[0],'lesson_number':1,'date':lesson_date,
+            'time':'15:00','meeting_link':'https://meet.example.test/room',
+        })
+        self.assertEqual(first.status_code,201,first.get_json())
+        lesson=first.get_json()
+        overlap=self.client.post('/api/tutoring/lessons',json={
+            'request_id':request_ids[1],'lesson_number':1,'date':lesson_date,
+            'time':'15:30','meeting_link':'https://meet.example.test/room-two',
+        })
+        self.assertEqual(overlap.status_code,409,overlap.get_json())
+        app._tutoring_update(lesson['id'],'TutoringLesson',{**lesson,'status':'reschedule_requested'})
+        self.client.post('/api/auth/logout')
+        self.login()
+        resolved=self.client.patch(f"/api/tutoring/lessons/{lesson['id']}",json={
+            'action':'resolve_reschedule','resolution':'approved',
+            'date':(datetime.now().date()+timedelta(days=2)).isoformat(),'time':'16:00',
+        })
+        self.assertEqual(resolved.status_code,200,resolved.get_json())
+        self.assertEqual(resolved.get_json()['status'],'rescheduled')
+        self.client.post('/api/auth/logout')
+        self.login(teacher_email,self.password)
+        completed=self.client.patch(f"/api/tutoring/lessons/{lesson['id']}",json={
+            'status':'completed','attendance':'present',
+        })
+        self.assertEqual(completed.status_code,200,completed.get_json())
+
+    def test_tutoring_rejects_a_time_that_has_already_passed_today(self):
+        current_time=datetime.now(app.SCHOOL_TIMEZONE)
+        error=app._tutoring_schedule_error({
+            'date':current_time.date().isoformat(),
+            'time':current_time.strftime('%H:%M'),
+            'teaching_mode':'online',
+            'meeting_link':'https://meet.example.test/room',
+        })
+        self.assertEqual(error,'Choose a lesson time that has not passed in the school timezone.')
+
+    def test_concurrent_tutoring_schedules_cannot_overlap(self):
+        teacher_email='tutor-race@school.test'
+        lesson_date=(datetime.now(app.SCHOOL_TIMEZONE).date()+timedelta(days=1)).isoformat()
+        with app.db() as conn:
+            for index in range(2):
+                request_id=self.add_record(conn,'TutoringRequest',{'teacher_email':teacher_email})
+                self.add_record(conn,'TutoringPayment',{
+                    'request_id':request_id,'lesson_number':0,'status':'paid',
+                })
+        request_ids=[row['id'] for row in app._tutoring_records('TutoringRequest')]
+        start=threading.Barrier(2)
+
+        def schedule(index):
+            start.wait(timeout=5)
+            return app._create_tutoring_lesson_locked({
+                'request_id':request_ids[index],
+                'lesson_number':1,
+                'teacher_email':teacher_email,
+                'date':lesson_date,
+                'time':'15:00' if index==0 else '15:30',
+                'duration':'60 minutes',
+                'teaching_mode':'online',
+                'meeting_link':f'https://meet.example.test/room-{index}',
+                'status':'scheduled',
+            },0)
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            results=list(executor.map(schedule,(0,1)))
+        self.assertEqual(sum(row[0] is not None for row in results),1)
+        self.assertEqual(sum(row[2]==409 for row in results),1)
+        self.assertTrue(any('already has a tutoring lesson' in (row[1] or '') for row in results))
+
+    def test_concurrent_tutoring_payouts_cannot_exceed_eligible_earnings(self):
+        teacher_email='tutor-payout-race@school.test'
+        with app.db() as conn:
+            request_id=self.add_record(conn,'TutoringRequest',{
+                'teacher_email':teacher_email,'quotation':{
+                    'number_of_lessons':1,'settlement_arrangement':'package_completion',
+                },
+            })
+            self.add_record(conn,'TutoringPayment',{
+                'request_id':request_id,'teacher_email':teacher_email,'status':'paid',
+                'tutor_earnings':900,'payment_arrangement':'package_upfront',
+            })
+            self.add_record(conn,'TutoringLesson',{
+                'request_id':request_id,'teacher_email':teacher_email,'status':'completed',
+                'parent_confirmation':'confirmed','lesson_number':1,
+            })
+        start=threading.Barrier(2)
+
+        def payout(index):
+            start.wait(timeout=5)
+            return app._create_tutoring_payout_locked(
+                teacher_email,700,'2026-12-17','bank_transfer',
+                f'PAYOUT-RACE-{index}','',teacher_email,'admin@school.local',
+            )
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            results=list(executor.map(payout,(1,2)))
+        self.assertEqual(sum(row[0] is not None for row in results),1)
+        self.assertEqual(sum(row[2]==409 for row in results),1)
+        self.assertEqual(sum(float(row.get('amount') or 0) for row in app._tutoring_records('TutoringPayout')),700)
+
+    def test_tutoring_dispute_blocks_payout_until_admin_confirms_completion(self):
+        teacher_email='tutor-dispute@school.test'
+        with app.db() as conn:
+            request_id=self.add_record(conn,'TutoringRequest',{
+                'teacher_email':teacher_email,'student_id':'student-1','student_name':'Learner',
+                'subject':'Mathematics','status':'accepted',
+                'quotation':{'number_of_lessons':1,'settlement_arrangement':'package_completion'},
+            })
+            self.add_record(conn,'TutoringPayment',{
+                'request_id':request_id,'teacher_email':teacher_email,'status':'paid',
+                'tutor_earnings':900,'lesson_number':0,'payment_arrangement':'package_upfront',
+            })
+            lesson_id=self.add_record(conn,'TutoringLesson',{
+                'request_id':request_id,'teacher_email':teacher_email,'student_id':'student-1',
+                'status':'completed','parent_confirmation':'disputed','lesson_number':1,
+            })
+        self.login()
+        held=self.client.post('/api/tutoring/payouts',json={
+            'teacher_email':teacher_email,'amount':900,'reference':'TUTOR-PAYOUT-001',
+        })
+        self.assertEqual(held.status_code,409,held.get_json())
+        resolution=self.client.patch(f'/api/tutoring/lessons/{lesson_id}',json={
+            'action':'resolve_dispute','resolution':'confirmed',
+        })
+        self.assertEqual(resolution.status_code,200,resolution.get_json())
+        self.assertEqual(resolution.get_json()['parent_confirmation'],'confirmed')
+        payout=self.client.post('/api/tutoring/payouts',json={
+            'teacher_email':teacher_email,'amount':900,'reference':'TUTOR-PAYOUT-001',
+        })
+        self.assertEqual(payout.status_code,201,payout.get_json())
+
+    def test_paystack_verification_does_not_revive_declined_tutoring_payment(self):
+        student_email='learner-paystack-tutoring@school.test'
+        self.add_account(student_email,'student')
+        with app.db() as conn:
+            student_id=self.add_record(conn,'Student',{
+                'full_name':'Learner','student_email':student_email,'level':'JSS 1',
+            })
+            request_id=self.add_record(conn,'TutoringRequest',{
+                'student_id':student_id,'student_name':'Learner','student_email':student_email,
+                'guardian_email':'guardian@school.test','teacher_email':'tutor@school.test',
+                'tutor_name':'Tutor','subject':'Mathematics','status':'accepted',
+                'commission_percent_snapshot':10,
+                'quotation':{
+                    'teaching_fee':1000,'transportation_fee':0,'number_of_lessons':1,
+                    'lesson_duration':'60 minutes','payment_arrangement':'package_upfront',
+                    'total':1000,
+                },
+            })
+            declined_id=self.add_record(conn,'TutoringPayment',{
+                'request_id':request_id,'lesson_number':0,'amount':1000,
+                'amount_required':1000,'status':'declined','payment_method':'bank_transfer',
+                'teacher_email':'tutor@school.test','student_id':student_id,
+            })
+        self.client.post('/api/auth/logout')
+        self.login(student_email,self.password)
+        gateway_responses=[
+            {'authorization_url':'https://checkout.paystack.test/authorize'},
+            {
+                'status':'success','reference':'','amount':100000,'currency':'NGN',
+                'paid_at':app.now(),'channel':'card',
+            },
+        ]
+        with patch.object(app,'_read_paystack_config',return_value={'secret_key':'test'}), \
+                patch.object(app,'_paystack_request',side_effect=gateway_responses) as gateway:
+            initialized=self.client.post('/api/payments/paystack/initialize',json={
+                'student_id':student_id,'fee_id':f'tutoring:{request_id}',
+            })
+            self.assertEqual(initialized.status_code,200,initialized.get_json())
+            reference=initialized.get_json()['reference']
+            gateway_responses[1]['reference']=reference
+            verified=self.client.post('/api/payments/paystack/verify',json={'reference':reference})
+        self.assertEqual(verified.status_code,200,verified.get_json())
+        gateway.assert_called()
+        with app.db() as conn:
+            declined=json.loads(conn.execute('SELECT data FROM records WHERE id=?',(declined_id,)).fetchone()['data'])
+            payments=[json.loads(row['data']) for row in conn.execute(
+                "SELECT data FROM records WHERE entity='TutoringPayment' AND json_extract(data,'$.request_id')=?",
+                (request_id,),
+            ).fetchall()]
+        self.assertEqual(declined['status'],'declined')
+        self.assertEqual(sum(payment.get('status')=='paid' for payment in payments),1)
+
     def test_principal_cannot_reconcile_tutoring_payment(self):
         with app.db() as conn:
             payment_id=self.add_record(conn,'TutoringPayment',{'teacher_email':'tutor@school.test','status':'pending_verification','amount':1000,'receipt_uri':'/uploads/proof.pdf','payment_method':'bank_transfer'})
@@ -1717,6 +2244,102 @@ class WorkflowTests(unittest.TestCase):
         self.login('principal@school.test',self.password)
         response=self.client.patch(f'/api/tutoring/payments/{payment_id}',json={'status':'paid'})
         self.assertEqual(response.status_code,403,response.get_json())
+
+    def test_tutoring_finance_report_reconciles_earnings_and_filters(self):
+        teacher_email='tutor-finance@school.test'
+        paid_at=datetime.now(app.SCHOOL_TIMEZONE).date().isoformat()+'T12:00:00+01:00'
+        with app.db() as conn:
+            request_id=self.add_record(conn,'TutoringRequest',{
+                'teacher_email':teacher_email,'quotation':{'number_of_lessons':1},
+            })
+            self.add_record(conn,'TutoringPayment',{
+                'request_id':request_id,'teacher_email':teacher_email,'status':'paid',
+                'amount':1000,'amount_paid':1000,'commission_amount':100,
+                'tutor_earnings':900,'paid_at':paid_at,
+            })
+            self.add_record(conn,'TutoringLesson',{
+                'request_id':request_id,'teacher_email':teacher_email,'status':'completed',
+                'parent_confirmation':'confirmed','lesson_number':1,
+            })
+            self.add_record(conn,'TutoringPayout',{
+                'teacher_email':teacher_email,'amount':200,'paid_on':paid_at[:10],
+                'reference':'FINANCE-REPORT-001',
+            })
+        self.login()
+        response=self.client.get(
+            '/api/tutoring/finance-report?start_date='+paid_at[:10]+'&end_date='+paid_at[:10]
+            +'&teacher_email='+teacher_email,
+        )
+        self.assertEqual(response.status_code,200,response.get_json())
+        report=response.get_json()
+        self.assertEqual(report['summary']['gross_collected'],1000)
+        self.assertEqual(report['summary']['commission_earned'],100)
+        self.assertEqual(report['summary']['teacher_earnings_accrued'],900)
+        self.assertEqual(report['summary']['payouts_recorded'],200)
+        self.assertEqual(report['summary']['outstanding_earnings'],700)
+        self.assertEqual(len(report['payments']),1)
+        self.client.post('/api/auth/logout')
+        self.login('principal@school.test',self.password)
+        forbidden=self.client.get('/api/tutoring/finance-report')
+        self.assertEqual(forbidden.status_code,403,forbidden.get_json())
+
+    def test_tutoring_refund_requires_external_transaction_reference(self):
+        with app.db() as conn:
+            payment_id=self.add_record(conn,'TutoringPayment',{
+                'teacher_email':'tutor-refund@school.test','status':'paid',
+                'amount':1000,'amount_paid':1000,'commission_amount':100,
+                'tutor_earnings':900,'payment_method':'bank_transfer',
+            })
+        self.login()
+        missing_reference=self.client.patch(
+            f'/api/tutoring/payments/{payment_id}',
+            json={'status':'refunded','decision_note':'Refunded outside the portal'},
+        )
+        self.assertEqual(missing_reference.status_code,400,missing_reference.get_json())
+        refunded=self.client.patch(
+            f'/api/tutoring/payments/{payment_id}',
+            json={'status':'refunded','refund_reference':'BANK-REFUND-002'},
+        )
+        self.assertEqual(refunded.status_code,200,refunded.get_json())
+        self.assertEqual(refunded.get_json()['refund_amount'],1000)
+        self.assertEqual(refunded.get_json()['refund_reference'],'BANK-REFUND-002')
+
+    def test_tutoring_workspace_limits_principal_and_bursary_to_their_roles(self):
+        bursar_email='bursar-tutoring@school.test'
+        self.add_account(bursar_email,'bursar')
+        with app.db() as conn:
+            self.add_record(conn,'TutorApplication',{
+                'teacher_email':'tutor-roles@school.test','full_name':'Tutor','contact':'private contact',
+                'status':'approved','active':True,
+            })
+            request_id=self.add_record(conn,'TutoringRequest',{
+                'teacher_email':'tutor-roles@school.test','student_name':'Learner',
+                'student_email':'student@school.test','guardian_email':'parent@school.test',
+                'parent_note':'private note','quotation':{'total':1000},'status':'accepted',
+            })
+            self.add_record(conn,'TutoringLesson',{
+                'request_id':request_id,'teacher_email':'tutor-roles@school.test',
+                'student_name':'Learner','student_email':'student@school.test',
+                'guardian_email':'parent@school.test','meeting_link':'https://meet.example.test/private',
+                'venue':'Private address','lesson_report':'private lesson detail','status':'scheduled',
+            })
+            self.add_record(conn,'TutoringPayment',{
+                'request_id':request_id,'teacher_email':'tutor-roles@school.test',
+                'student_name':'Learner','status':'paid','amount':1000,
+            })
+        self.login('principal@school.test',self.password)
+        principal=self.client.get('/api/tutoring/workspace').get_json()
+        self.assertEqual(principal['payments'],[])
+        self.assertEqual(principal['settings'],{})
+        self.assertNotIn('parent_note',principal['requests'][0])
+        self.assertNotIn('meeting_link',principal['lessons'][0])
+        self.client.post('/api/auth/logout')
+        self.login(bursar_email,self.password)
+        bursar=self.client.get('/api/tutoring/workspace').get_json()
+        self.assertEqual(bursar['requests'],[])
+        self.assertEqual(bursar['lessons'],[])
+        self.assertEqual(bursar['payments'][0]['amount'],1000)
+        self.assertNotIn('contact',bursar['applications'][0])
 
     def test_school_settings_saves_and_validates_public_application_url(self):
         with app.db() as conn:

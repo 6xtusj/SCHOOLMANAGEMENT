@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { base44 } from '@/api/base44Client';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -44,9 +44,15 @@ export default function TutoringWorkspace({ role, student }) {
   const [paymentReferences, setPaymentReferences] = useState({});
   const [paymentLessonNumbers, setPaymentLessonNumbers] = useState({});
   const [paymentBusy, setPaymentBusy] = useState(false);
+  const [requestSubmitting, setRequestSubmitting] = useState(false);
+  const requestSubmittingRef = useRef(false);
   const [tutorSearch, setTutorSearch] = useState('');
   const [tutorSubjectFilter, setTutorSubjectFilter] = useState('');
   const [tutorModeFilter, setTutorModeFilter] = useState('');
+  const [reportStartDate, setReportStartDate] = useState('');
+  const [reportEndDate, setReportEndDate] = useState('');
+  const [reportTeacher, setReportTeacher] = useState('');
+  const [financeReport, setFinanceReport] = useState(null);
 
   const load = async () => {
     setLoading(true);
@@ -54,7 +60,7 @@ export default function TutoringWorkspace({ role, student }) {
       const workspace = await tutoringApi('/workspace');
       setData(workspace);
       if (student?.id) setRequest((current) => ({ ...current, student_id: student.id }));
-      else if (role === 'parent' && workspace.student_options?.length && !request.student_id) setRequest((current) => ({ ...current, student_id: workspace.student_options[0].id }));
+      else if (['parent','student'].includes(role) && workspace.student_options?.length && !request.student_id) setRequest((current) => ({ ...current, student_id: workspace.student_options[0].id }));
       if (role === 'teacher') {
         const own = workspace.applications?.[0];
         const profile = workspace.teacher_profile || {};
@@ -82,6 +88,17 @@ export default function TutoringWorkspace({ role, student }) {
   };
 
   useEffect(() => { load(); }, [role, student?.id]);
+
+  useEffect(() => {
+    if (!['admin','bursar'].includes(role)) return;
+    const params = new URLSearchParams();
+    if (reportStartDate) params.set('start_date', reportStartDate);
+    if (reportEndDate) params.set('end_date', reportEndDate);
+    if (reportTeacher) params.set('teacher_email', reportTeacher);
+    tutoringApi(`/finance-report?${params.toString()}`)
+      .then(setFinanceReport)
+      .catch((error) => setMessage(error.message));
+  }, [role, reportStartDate, reportEndDate, reportTeacher]);
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
@@ -121,16 +138,24 @@ export default function TutoringWorkspace({ role, student }) {
   };
 
   const createRequest = async () => {
+    // The ref locks synchronously, before React has a chance to rerender the button.
+    if (requestSubmittingRef.current) return;
     setMessage('');
     if (!request.student_id || !request.tutor_application_id) {
       setMessage('Choose a tutor and student.');
       return;
     }
+    requestSubmittingRef.current = true;
+    setRequestSubmitting(true);
     try {
       await tutoringApi('/requests', { method: 'POST', body: JSON.stringify({ ...request, preferred_hours: `${request.preferred_start_time}–${request.preferred_end_time}` }) });
       setMessage('Tutoring request submitted.');
       await load();
     } catch (error) { setMessage(error.message); }
+    finally {
+      requestSubmittingRef.current = false;
+      setRequestSubmitting(false);
+    }
   };
 
   const updateRequest = async (id, action, extra = {}) => {
@@ -163,16 +188,19 @@ export default function TutoringWorkspace({ role, student }) {
   const payTutoringOnline = async (requestId, studentId, lessonNumber = 1, perLesson = false) => {
     setPaymentBusy(true); setMessage('Connecting securely to Paystack…');
     try {
-      const result = await base44.payments.initializePaystack({ student_id: studentId, fee_id: `tutoring:${requestId}${perLesson ? `:${lessonNumber}` : ''}`, callback_path: '/parent/tutoring' });
+      const callback_path = role === 'student' ? '/student/tutoring' : '/parent/tutoring';
+      const result = await base44.payments.initializePaystack({ student_id: studentId, fee_id: `tutoring:${requestId}${perLesson ? `:${lessonNumber}` : ''}`, callback_path });
       if (!result.authorization_url) throw new Error('Paystack did not return a checkout link.');
       window.location.assign(result.authorization_url);
     } catch (error) { setMessage(error.message); setPaymentBusy(false); }
   };
 
   const updatePayment = async (id, status) => {
-    const decision_note = ['declined','refunded'].includes(status) ? (window.prompt(status === 'refunded' ? 'Optional refund reason/reference:' : 'Optional reason for declining this payment proof:') || '') : '';
+    const decision_note = ['declined','refunded'].includes(status) ? (window.prompt(status === 'refunded' ? 'Optional refund reason:' : 'Optional reason for declining this payment proof:') || '') : '';
+    const refund_reference = status === 'refunded' ? window.prompt('Enter the refund transaction reference (refund must already be processed):') : '';
+    if (status === 'refunded' && !refund_reference) return;
     try {
-      await tutoringApi(`/payments/${id}`, { method: 'PATCH', body: JSON.stringify({ status, decision_note }) });
+      await tutoringApi(`/payments/${id}`, { method: 'PATCH', body: JSON.stringify({ status, decision_note, refund_reference }) });
       setMessage(status === 'paid' ? 'Payment approved.' : 'Payment decision recorded.');
       await load();
     } catch (error) { setMessage(error.message); }
@@ -217,6 +245,15 @@ export default function TutoringWorkspace({ role, student }) {
     } catch (error) { setMessage(error.message); }
   };
 
+  const updateLesson = async (id, payload, successMessage) => {
+    setMessage('');
+    try {
+      await tutoringApi(`/lessons/${id}`, { method: 'PATCH', body: JSON.stringify(payload) });
+      await load();
+      setMessage(successMessage);
+    } catch (error) { setMessage(error.message); }
+  };
+
   if (loading) return <div className="flex items-center gap-2 py-10 text-sm text-muted-foreground"><Loader2 className="h-4 w-4 animate-spin" /> Loading tutoring records…</div>;
 
   if (!data) return <div className="surface p-5 text-sm text-destructive">{message || 'Tutoring records could not be loaded.'}</div>;
@@ -230,6 +267,36 @@ export default function TutoringWorkspace({ role, student }) {
   const schoolCommission = paidTutoringPayments.reduce((sum, payment) => sum + Number(payment.commission_amount || 0), 0);
   const teacherEarnings = paidTutoringPayments.reduce((sum, payment) => sum + Number(payment.tutor_earnings || 0), 0);
   const teacherPayouts = (data.payouts || []).reduce((sum, payout) => sum + Number(payout.amount || 0), 0);
+  const exportFinanceReport = () => {
+    if (!financeReport) return;
+    const rows = [
+      ['Report','Value'],
+      ...Object.entries(financeReport.summary || {}),
+      [],
+      ['Teacher','Email','Eligible earnings','Payouts recorded','Outstanding earnings','Overpaid amount'],
+      ...(financeReport.teachers || []).map((teacher) => [teacher.teacher_name,teacher.teacher_email,teacher.eligible_earnings,teacher.payouts_recorded,teacher.outstanding_earnings,teacher.overpaid_amount]),
+      [],
+      ['Payment date','Tutor','Student','Amount','Status','Commission','Tutor earnings','Payment reference'],
+      ...(financeReport.payments || []).map((payment) => [payment.paid_at || payment.submitted_at,payment.tutor_name,payment.student_name,payment.amount_paid || payment.amount,payment.status,payment.commission_amount,payment.tutor_earnings,payment.reference]),
+      [],
+      ['Refund date','Tutor','Student','Amount','Refund reference','Reason'],
+      ...(financeReport.refunds || []).map((payment) => [payment.refunded_at,payment.tutor_name,payment.student_name,payment.refund_amount,payment.refund_reference,payment.decision_note]),
+      [],
+      ['Payout date','Tutor','Amount','Payment reference','Earnings period'],
+      ...(financeReport.payouts || []).map((payout) => [payout.paid_on,payout.teacher_name,payout.amount,payout.reference,payout.earnings_period]),
+    ];
+    const csv = rows.map((row) => row.map((value) => {
+      const text = String(value ?? '');
+      const safe = /^[\t\r ]*[=+\-@]/.test(text) ? `'${text}` : text;
+      return `"${safe.replaceAll('"','""')}"`;
+    }).join(',')).join('\n');
+    const url = URL.createObjectURL(new Blob([csv],{type:'text/csv;charset=utf-8'}));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = 'tutoring-financial-report.csv';
+    link.click();
+    URL.revokeObjectURL(url);
+  };
   const visibleTutors = (data.applications || []).filter((tutor) => {
     const query=tutorSearch.trim().toLowerCase();
     const matchesQuery=!query || [tutor.full_name,tutor.description,tutor.qualifications,tutor.experience,...(tutor.subjects||[]),...(tutor.classes||[])].some((value) => String(value||'').toLowerCase().includes(query));
@@ -237,6 +304,7 @@ export default function TutoringWorkspace({ role, student }) {
     const matchesMode=!tutorModeFilter || (tutor.teaching_modes||[]).includes(tutorModeFilter);
     return matchesQuery && matchesSubject && matchesMode;
   });
+  const managedApplications = (data.applications || []).filter((tutor) => role !== 'admin' || !['pending','more_information'].includes(tutor.status));
 
   return (
     <div className="space-y-5">
@@ -244,7 +312,8 @@ export default function TutoringWorkspace({ role, student }) {
       {!data.enabled && <section className="surface p-4"><div className="flex items-center gap-2"><GraduationCap className="h-5 w-5 text-muted-foreground" /><p className="text-sm font-medium">Tutoring is currently disabled for new requests.</p></div><p className="mt-1 text-xs text-muted-foreground">Existing tutoring lessons, payment records and history remain available.</p></section>}
 
       {['admin','principal'].includes(role) && <section className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4"><div className="surface p-4"><p className="text-xs text-muted-foreground">Approved tutors</p><p className="text-2xl font-semibold">{data.applications.filter((item) => item.status === 'approved').length}</p></div><div className="surface p-4"><p className="text-xs text-muted-foreground">Tutoring requests</p><p className="text-2xl font-semibold">{data.requests.length}</p></div><div className="surface p-4"><p className="text-xs text-muted-foreground">Completed lessons</p><p className="text-2xl font-semibold">{data.lessons.filter((item) => item.status === 'completed').length}</p></div><div className="surface p-4"><p className="text-xs text-muted-foreground">Open lesson disputes</p><p className="text-2xl font-semibold">{data.lessons.filter((item) => item.parent_confirmation === 'disputed').length}</p></div></section>}
-      {['admin','principal','bursar','teacher'].includes(role) && <section className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4"><div className="surface p-4"><p className="text-xs text-muted-foreground">Verified tutoring payments</p><p className="text-xl font-semibold">{naira(tutoringRevenue)}</p></div><div className="surface p-4"><p className="text-xs text-muted-foreground">School commission</p><p className="text-xl font-semibold">{naira(schoolCommission)}</p></div><div className="surface p-4"><p className="text-xs text-muted-foreground">Teacher earnings accrued</p><p className="text-xl font-semibold">{naira(teacherEarnings)}</p></div><div className="surface p-4"><p className="text-xs text-muted-foreground">Payouts recorded</p><p className="text-xl font-semibold">{naira(teacherPayouts)}</p></div></section>}
+      {['admin','bursar','teacher'].includes(role) && <section className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4"><div className="surface p-4"><p className="text-xs text-muted-foreground">Verified tutoring payments</p><p className="text-xl font-semibold">{naira(tutoringRevenue)}</p></div><div className="surface p-4"><p className="text-xs text-muted-foreground">School commission</p><p className="text-xl font-semibold">{naira(schoolCommission)}</p></div><div className="surface p-4"><p className="text-xs text-muted-foreground">Teacher earnings accrued</p><p className="text-xl font-semibold">{naira(teacherEarnings)}</p></div><div className="surface p-4"><p className="text-xs text-muted-foreground">Payouts recorded</p><p className="text-xl font-semibold">{naira(teacherPayouts)}</p></div></section>}
+      {['admin','bursar'].includes(role) && <section className="surface space-y-4 p-5"><div className="flex flex-wrap items-center justify-between gap-2"><div><h2 className="font-semibold">Tutoring financial report</h2><p className="text-xs text-muted-foreground">Collections, refunds, commissions, teacher earnings, payouts and outstanding balances.</p></div><Button size="sm" variant="outline" onClick={exportFinanceReport} disabled={!financeReport}>Export report CSV</Button></div><div className="grid gap-2 sm:grid-cols-3"><label className="text-xs">From<input className="mt-1 h-10 w-full rounded-md border bg-background px-3 text-sm" type="date" value={reportStartDate} onChange={(event) => setReportStartDate(event.target.value)} /></label><label className="text-xs">To<input className="mt-1 h-10 w-full rounded-md border bg-background px-3 text-sm" type="date" value={reportEndDate} onChange={(event) => setReportEndDate(event.target.value)} /></label><label className="text-xs">Tutor<select className="mt-1 h-10 w-full rounded-md border bg-background px-3 text-sm" value={reportTeacher} onChange={(event) => setReportTeacher(event.target.value)}><option value="">All tutors</option>{data.applications.map((tutor) => <option key={tutor.id} value={tutor.teacher_email}>{tutor.full_name || tutor.teacher_email}</option>)}</select></label></div>{financeReport && <><div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">{[['Gross collected',financeReport.summary.gross_collected],['Refunds',financeReport.summary.refunds],['Net collected',financeReport.summary.net_collected],['Commission earned',financeReport.summary.commission_earned],['Teacher earnings accrued',financeReport.summary.teacher_earnings_accrued],['Payouts recorded',financeReport.summary.payouts_recorded],['Outstanding earnings',financeReport.summary.outstanding_earnings],['Overpaid earnings',financeReport.summary.overpaid_earnings]].map(([label,amount]) => <div key={label} className="rounded-md border p-3"><p className="text-xs text-muted-foreground">{label}</p><p className="font-semibold">{naira(amount)}</p></div>)}</div><div className="space-y-2">{financeReport.teachers.map((teacher) => <div key={teacher.teacher_email} className="flex flex-wrap justify-between gap-2 border-t pt-2 text-sm"><span>{teacher.teacher_name} · {teacher.teacher_email}</span><span>Eligible {naira(teacher.eligible_earnings)} · Paid {naira(teacher.payouts_recorded)} · Outstanding {naira(teacher.outstanding_earnings)}</span></div>)}</div></>}</section>}
 
       {role === 'teacher' && (
         <section className="surface space-y-3 p-5">
@@ -271,7 +340,7 @@ export default function TutoringWorkspace({ role, student }) {
         </section>
       )}
 
-      {role === 'parent' && data.enabled && (
+      {['parent','student'].includes(role) && data.enabled && (
         <section className="surface space-y-4 p-5">
           <h2 className="font-semibold">Find a tutor</h2>
           {student && <p className="text-xs text-muted-foreground">Requesting tutoring for {student.full_name} · {student.class_arm_name || student.level}</p>}
@@ -290,15 +359,22 @@ export default function TutoringWorkspace({ role, student }) {
             {request.teaching_mode === 'private' && <Input placeholder="Preferred location / service area" value={request.service_area} onChange={(e) => setRequest({ ...request, service_area: e.target.value })} />}
             <div className="flex flex-wrap gap-3 text-xs">{['Monday','Tuesday','Wednesday','Thursday','Friday','Saturday','Sunday'].map((day) => <label key={day} className="flex items-center gap-1"><input type="checkbox" checked={request.preferred_days.split(',').filter(Boolean).includes(day)} onChange={(e) => setRequest((current) => ({ ...current, preferred_days: e.target.checked ? [...current.preferred_days.split(',').filter(Boolean), day].join(',') : current.preferred_days.split(',').filter((value) => value !== day).join(',') }))} />{day.slice(0,3)}</label>)}</div>
           </div>
-          <Button onClick={createRequest}>Send tutoring request</Button>
+          <Button onClick={createRequest} disabled={requestSubmitting || !request.student_id || !request.tutor_application_id}>{requestSubmitting && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}{requestSubmitting ? 'Sending request…' : 'Send tutoring request'}</Button>
         </section>
       )}
 
       {(role === 'admin' || role === 'principal') && (
-        <section className="surface space-y-3 p-5">
-          <div className="flex flex-wrap items-center justify-between gap-2"><h2 className="font-semibold">{role === 'admin' ? 'Tutor applications and management' : 'Tutoring oversight'}</h2><Button size="sm" variant="outline" onClick={() => { const rows=[['Tutor','Email','Status','Subjects','Classes','Reviews','Average rating'],...data.applications.map((tutor) => [tutor.full_name,tutor.teacher_email,tutor.status,(tutor.subjects||[]).join('; '),(tutor.classes||[]).join('; '),tutor.review_count||0,tutor.rating_average||''])]; const csv=rows.map((row) => row.map((value) => `"${String(value ?? '').replaceAll('"','""')}"`).join(',')).join('\n'); const url=URL.createObjectURL(new Blob([csv],{type:'text/csv;charset=utf-8'})); const link=document.createElement('a'); link.href=url; link.download='tutoring-tutors-report.csv'; link.click(); URL.revokeObjectURL(url); }}>Export tutor report</Button></div>
-          {data.applications.length ? data.applications.map((tutor) => <div key={tutor.id} className="flex flex-wrap items-center justify-between gap-3 border-t py-3"><div className="flex items-center gap-3">{tutor.photo_url ? <img src={tutor.photo_url} alt={tutor.full_name} className="h-12 w-12 rounded-full object-cover" /> : <div className="h-12 w-12 rounded-full bg-muted" />}<div><p className="text-sm font-medium">{tutor.full_name || tutor.teacher_email}</p><p className="text-xs text-muted-foreground">{tutor.subjects?.join(', ')} · {tutor.classes?.join(', ')}</p><p className="mt-1 text-xs">{tutor.description}</p></div></div><div className="flex flex-wrap gap-2"><Badge>{tutor.status}</Badge>{role === 'admin' && <><Button size="sm" onClick={() => updateApplication(tutor.id, 'approved')}>Approve / reinstate</Button><Button size="sm" variant="outline" onClick={() => updateApplication(tutor.id, 'more_information')}>More information</Button><Button size="sm" variant="outline" onClick={() => updateApplication(tutor.id, 'rejected')}>Reject</Button><Button size="sm" variant="outline" onClick={() => updateApplication(tutor.id, 'suspended')}>Suspend</Button></>}</div></div>) : <p className="text-xs text-muted-foreground">No tutoring applications.</p>}
-        </section>
+        <>
+          {role === 'admin' && <section className="surface space-y-3 p-5">
+            <h2 className="font-semibold">Tutor applications awaiting review</h2>
+            <p className="text-xs text-muted-foreground">Once an application is approved or rejected, it leaves this queue and appears under Tutor management below.</p>
+            {data.applications.filter((tutor) => ['pending','more_information'].includes(tutor.status)).length ? data.applications.filter((tutor) => ['pending','more_information'].includes(tutor.status)).map((tutor) => <div key={tutor.id} className="flex flex-wrap items-center justify-between gap-3 border-t py-3"><div className="flex items-center gap-3">{tutor.photo_url ? <img src={tutor.photo_url} alt={tutor.full_name} className="h-12 w-12 rounded-full object-cover" /> : <div className="h-12 w-12 rounded-full bg-muted" />}<div><p className="text-sm font-medium">{tutor.full_name || tutor.teacher_email}</p><p className="text-xs text-muted-foreground">{tutor.subjects?.join(', ')} · {tutor.classes?.join(', ')}</p><p className="mt-1 text-xs">{tutor.description}</p><Badge>{tutor.status === 'more_information' ? 'More information requested' : 'Pending review'}</Badge></div></div><div className="flex flex-wrap gap-2"><Button size="sm" onClick={() => updateApplication(tutor.id, 'approved')}>Approve</Button><Button size="sm" variant="outline" onClick={() => updateApplication(tutor.id, 'more_information')}>More information</Button><Button size="sm" variant="outline" onClick={() => updateApplication(tutor.id, 'rejected')}>Reject</Button></div></div>) : <p className="text-xs text-muted-foreground">No applications are awaiting review.</p>}
+          </section>}
+          <section className="surface space-y-3 p-5">
+            <div className="flex flex-wrap items-center justify-between gap-2"><div><h2 className="font-semibold">{role === 'admin' ? 'Tutor management' : 'Tutoring oversight'}</h2><p className="text-xs text-muted-foreground">Approved, rejected and suspended tutor applications are listed here.</p></div><Button size="sm" variant="outline" onClick={() => { const rows=[['Tutor','Email','Status','Subjects','Classes','Reviews','Average rating'],...data.applications.map((tutor) => [tutor.full_name,tutor.teacher_email,tutor.status,(tutor.subjects||[]).join('; '),(tutor.classes||[]).join('; '),tutor.review_count||0,tutor.rating_average||''])]; const csv=rows.map((row) => row.map((value) => `"${String(value ?? '').replaceAll('"','""')}"`).join(',')).join('\n'); const url=URL.createObjectURL(new Blob([csv],{type:'text/csv;charset=utf-8'})); const link=document.createElement('a'); link.href=url; link.download='tutoring-tutors-report.csv'; link.click(); URL.revokeObjectURL(url); }}>Export tutor report</Button></div>
+            {managedApplications.length ? managedApplications.map((tutor) => <div key={tutor.id} className="flex flex-wrap items-center justify-between gap-3 border-t py-3"><div className="flex items-center gap-3">{tutor.photo_url ? <img src={tutor.photo_url} alt={tutor.full_name} className="h-12 w-12 rounded-full object-cover" /> : <div className="h-12 w-12 rounded-full bg-muted" />}<div><p className="text-sm font-medium">{tutor.full_name || tutor.teacher_email}</p><p className="text-xs text-muted-foreground">{tutor.subjects?.join(', ')} · {tutor.classes?.join(', ')}</p><p className="mt-1 text-xs">{tutor.description}</p><Badge>{tutor.status}</Badge></div></div><div className="flex flex-wrap gap-2">{role === 'admin' && <>{tutor.status === 'approved' ? <Button size="sm" variant="outline" onClick={() => updateApplication(tutor.id, 'suspended')}>Suspend tutor</Button> : <Button size="sm" onClick={() => updateApplication(tutor.id, 'approved')}>Approve / reinstate</Button>}{tutor.status === 'approved' && <Button size="sm" variant="outline" onClick={() => updateApplication(tutor.id, 'rejected')}>Remove approval</Button>}</>}</div></div>) : <p className="text-xs text-muted-foreground">No decided tutor applications yet.</p>}
+          </section>
+        </>
       )}
 
       {data.requests.length > 0 && (
@@ -310,18 +386,48 @@ export default function TutoringWorkspace({ role, student }) {
               {item.quotation && <p className="mt-2 text-xs">Quotation: {naira(item.quotation.total)} total · Teaching {naira(item.quotation.teaching_fee)} per {item.quotation.price_unit?.replace('_',' ') || 'lesson'} · Transport {naira(item.quotation.transportation_fee)} · {item.quotation.number_of_lessons} lessons · {item.quotation.payment_arrangement === 'per_lesson' ? 'Pay per lesson' : 'Package upfront'} · Revision {item.revision_count}</p>}
               {role === 'teacher' && ['pending', 'accepted_for_quotation'].includes(item.status) && <div className="mt-3 flex flex-wrap gap-2"><Button size="sm" onClick={() => updateRequest(item.id, 'accept')}>Accept for quotation</Button><Button size="sm" variant="outline" onClick={() => updateRequest(item.id, 'decline')}>Decline</Button></div>}
               {role === 'teacher' && ['accepted_for_quotation', 'quotation_sent'].includes(item.status) && <div className="mt-3 grid gap-2 sm:grid-cols-3"><Input type="number" placeholder="Teaching fee" value={quotation[item.id]?.teaching_fee || ''} onChange={(e) => setQuotation({ ...quotation, [item.id]: { ...quotation[item.id], teaching_fee: e.target.value } })} />{item.teaching_mode === 'private' && <Input type="number" placeholder="Transportation fee" value={quotation[item.id]?.transportation_fee || ''} onChange={(e) => setQuotation({ ...quotation, [item.id]: { ...quotation[item.id], transportation_fee: e.target.value } })} />}<Input type="number" min="1" placeholder="Number of lessons" value={quotation[item.id]?.number_of_lessons || ''} onChange={(e) => setQuotation({ ...quotation, [item.id]: { ...quotation[item.id], number_of_lessons: e.target.value } })} /><Input placeholder="Schedule" value={quotation[item.id]?.schedule || ''} onChange={(e) => setQuotation({ ...quotation, [item.id]: { ...quotation[item.id], schedule: e.target.value } })} /><select className="h-10 rounded-md border bg-background px-3 text-sm" value={quotation[item.id]?.payment_arrangement || 'package_upfront'} onChange={(e) => setQuotation({ ...quotation, [item.id]: { ...quotation[item.id], payment_arrangement: e.target.value } })}><option value="package_upfront">Package payment upfront</option><option value="per_lesson">Pay per lesson</option></select><select className="h-10 rounded-md border bg-background px-3 text-sm" value={quotation[item.id]?.settlement_arrangement || 'package_completion'} onChange={(e) => setQuotation({ ...quotation, [item.id]: { ...quotation[item.id], settlement_arrangement: e.target.value } })}><option value="package_completion">Teacher paid after package completion</option><option value="per_lesson_completion">Teacher paid after each confirmed lesson</option></select><Button size="sm" onClick={() => updateRequest(item.id, 'quotation', quotation[item.id] || {})}>{item.status === 'quotation_sent' ? 'Submit revised quotation' : 'Submit quotation'}</Button></div>}
-              {role === 'parent' && item.status === 'quotation_sent' && <div className="mt-3 flex gap-2"><Button size="sm" onClick={() => updateRequest(item.id, 'accept_quotation')}>Accept quotation</Button><Button size="sm" variant="outline" onClick={() => updateRequest(item.id, 'decline')}>Decline</Button></div>}
-              {role === 'parent' && item.status === 'accepted' && !paymentAlreadyRecorded(item) && <div className="mt-3 grid gap-2 sm:grid-cols-3">{item.quotation?.payment_arrangement === 'per_lesson' && <select className="h-10 rounded-md border bg-background px-3 text-sm" value={paymentLessonNumbers[item.id] || '1'} onChange={(e) => setPaymentLessonNumbers((current) => ({ ...current, [item.id]: e.target.value }))}>{Array.from({ length: Number(item.quotation.number_of_lessons || 1) }, (_, index) => <option key={index + 1} value={index + 1}>Pay for lesson {index + 1}</option>)}</select>}<input type="file" accept="image/*,.pdf" className="text-xs" onChange={(e) => setPaymentProofs((current) => ({ ...current, [item.id]: e.target.files?.[0] || null }))} /><Input placeholder="Transfer reference (optional)" value={paymentReferences[item.id] || ''} onChange={(e) => setPaymentReferences((current) => ({ ...current, [item.id]: e.target.value }))} /><Button size="sm" disabled={paymentBusy || !paymentProofs[item.id]} onClick={() => createPayment(item.id, Number(paymentLessonNumbers[item.id] || 1))}>Submit bank-transfer proof</Button>{request.student_id && <Button size="sm" variant="outline" disabled={paymentBusy} onClick={() => payTutoringOnline(item.id, request.student_id, Number(paymentLessonNumbers[item.id] || 1), item.quotation?.payment_arrangement === 'per_lesson')}>Pay online with Paystack</Button>}</div>}
-              {(role === 'teacher' || role === 'admin') && item.status === 'accepted' && <div className="mt-3 grid gap-2 sm:grid-cols-4"><select className="h-10 rounded-md border bg-background px-3 text-sm" value={lesson[item.id]?.lesson_number || '1'} onChange={(e) => setLesson({ ...lesson, [item.id]: { ...lesson[item.id], lesson_number: Number(e.target.value) } })}>{Array.from({ length: Number(item.quotation?.number_of_lessons || 1) }, (_, index) => <option key={index + 1} value={index + 1}>Lesson {index + 1}</option>)}</select><Input type="date" value={lesson[item.id]?.date || ''} onChange={(e) => setLesson({ ...lesson, [item.id]: { ...lesson[item.id], date: e.target.value } })} /><Input type="time" value={lesson[item.id]?.time || ''} onChange={(e) => setLesson({ ...lesson, [item.id]: { ...lesson[item.id], time: e.target.value } })} /><Input placeholder={item.teaching_mode === 'online' ? 'Meeting link' : 'Agreed venue'} value={item.teaching_mode === 'online' ? lesson[item.id]?.meeting_link || '' : lesson[item.id]?.venue || ''} onChange={(e) => setLesson({ ...lesson, [item.id]: { ...lesson[item.id], ...(item.teaching_mode === 'online' ? { meeting_link: e.target.value } : { venue: e.target.value }) } })} /><Button size="sm" onClick={() => scheduleLesson(item.id)}><CalendarDays className="mr-2 h-4 w-4" />Schedule</Button></div>}
+              {['parent','student'].includes(role) && item.status === 'quotation_sent' && <div className="mt-3 flex gap-2"><Button size="sm" onClick={() => updateRequest(item.id, 'accept_quotation')}>Accept quotation</Button><Button size="sm" variant="outline" onClick={() => updateRequest(item.id, 'decline')}>Decline</Button></div>}
+              {['parent','student'].includes(role) && item.status === 'accepted' && !paymentAlreadyRecorded(item) && <div className="mt-3 grid gap-2 sm:grid-cols-3">{item.quotation?.payment_arrangement === 'per_lesson' && <select className="h-10 rounded-md border bg-background px-3 text-sm" value={paymentLessonNumbers[item.id] || '1'} onChange={(e) => setPaymentLessonNumbers((current) => ({ ...current, [item.id]: e.target.value }))}>{Array.from({ length: Number(item.quotation.number_of_lessons || 1) }, (_, index) => <option key={index + 1} value={index + 1}>Pay for lesson {index + 1}</option>)}</select>}<input type="file" accept="image/*,.pdf" className="text-xs" onChange={(e) => setPaymentProofs((current) => ({ ...current, [item.id]: e.target.files?.[0] || null }))} /><Input placeholder="Transfer reference (optional)" value={paymentReferences[item.id] || ''} onChange={(e) => setPaymentReferences((current) => ({ ...current, [item.id]: e.target.value }))} /><Button size="sm" disabled={paymentBusy || !paymentProofs[item.id]} onClick={() => createPayment(item.id, Number(paymentLessonNumbers[item.id] || 1))}>Submit bank-transfer proof</Button>{request.student_id && <Button size="sm" variant="outline" disabled={paymentBusy} onClick={() => payTutoringOnline(item.id, request.student_id, Number(paymentLessonNumbers[item.id] || 1), item.quotation?.payment_arrangement === 'per_lesson')}>Pay online with Paystack</Button>}</div>}
+                      {(role === 'teacher' || role === 'admin') && item.status === 'accepted' && <div className="mt-3 grid gap-2 sm:grid-cols-4"><select className="h-10 rounded-md border bg-background px-3 text-sm" value={lesson[item.id]?.lesson_number || '1'} onChange={(e) => setLesson({ ...lesson, [item.id]: { ...lesson[item.id], lesson_number: Number(e.target.value) } })}>{Array.from({ length: Number(item.quotation?.number_of_lessons || 1) }, (_, index) => <option key={index + 1} value={index + 1}>Lesson {index + 1}</option>)}</select><Input type="date" value={lesson[item.id]?.date || ''} onChange={(e) => setLesson({ ...lesson, [item.id]: { ...lesson[item.id], date: e.target.value } })} /><Input type="time" value={lesson[item.id]?.time || ''} onChange={(e) => setLesson({ ...lesson, [item.id]: { ...lesson[item.id], time: e.target.value } })} /><Input placeholder={item.teaching_mode === 'online' ? 'Meeting link' : 'Agreed venue'} value={item.teaching_mode === 'online' ? lesson[item.id]?.meeting_link || '' : lesson[item.id]?.venue || ''} onChange={(e) => setLesson({ ...lesson, [item.id]: { ...lesson[item.id], ...(item.teaching_mode === 'online' ? { meeting_link: e.target.value } : { venue: e.target.value }) } })} /><Button size="sm" onClick={() => scheduleLesson(item.id)}><CalendarDays className="mr-2 h-4 w-4" />Schedule</Button></div>}
             </div>
           ))}
         </section>
       )}
 
       {data.lessons.length > 0 && (
-        <section className="surface p-5"><h2 className="mb-3 font-semibold">Tutoring timetable</h2>{data.lessons.map((item) => <div key={item.id} className="flex flex-wrap justify-between gap-2 border-t py-3 text-sm"><div><p className="font-medium">{item.subject} · {item.student_name}</p><p className="text-xs text-muted-foreground">{item.date} · {item.time} · {item.duration} · {item.teaching_mode} · {item.status}</p>{item.teaching_mode === 'online' && item.meeting_link && <a className="text-xs text-primary underline" href={item.meeting_link} target="_blank" rel="noreferrer">Open meeting</a>}{item.parent_confirmation && <p className="text-xs text-muted-foreground">Parent confirmation: {item.parent_confirmation}</p>}</div>{role === 'teacher' && ['scheduled','reschedule_requested','cancellation_requested'].includes(item.status) && <div className="flex flex-wrap gap-2"><Button size="sm" variant="outline" onClick={async () => { try { const attendance = window.prompt('Student attendance (present / absent):', 'present'); if (attendance === null) return; const lesson_report = window.prompt('Brief lesson report (optional):', '') || ''; await tutoringApi(`/lessons/${item.id}`, { method: 'PATCH', body: JSON.stringify({ status: 'completed', attendance, lesson_report }) }); await load(); setMessage('Lesson marked completed. Waiting for parent confirmation.'); } catch (error) { setMessage(error.message); } }}>Mark completed</Button><Button size="sm" variant="outline" onClick={async () => { try { await tutoringApi(`/lessons/${item.id}`, { method: 'PATCH', body: JSON.stringify({ status: 'cancelled' }) }); await load(); setMessage('Lesson cancellation recorded.'); } catch (error) { setMessage(error.message); } }}>Cancel lesson</Button><Button size="sm" variant="outline" onClick={async () => { const date=window.prompt('New lesson date (YYYY-MM-DD):',item.date); if(!date)return; const time=window.prompt('New lesson time (HH:MM):',item.time); if(!time)return; try { await tutoringApi(`/lessons/${item.id}`, { method: 'PATCH', body: JSON.stringify({ status: 'rescheduled', date, time }) }); await load(); setMessage('Lesson rescheduled.'); } catch (error) { setMessage(error.message); } }}>Reschedule</Button></div>}{role === 'parent' && item.status === 'scheduled' && <div className="flex gap-2"><Button size="sm" variant="outline" onClick={async () => { const message=window.prompt('Optional reason for requesting cancellation:') || ''; try { await tutoringApi(`/lessons/${item.id}`, { method: 'PATCH', body: JSON.stringify({ action: 'request_cancellation', message }) }); await load(); setMessage('Cancellation request sent to the tutor and school.'); } catch (error) { setMessage(error.message); } }}>Request cancellation</Button><Button size="sm" variant="outline" onClick={async () => { const message=window.prompt('Preferred alternative date and time:') || ''; try { await tutoringApi(`/lessons/${item.id}`, { method: 'PATCH', body: JSON.stringify({ action: 'request_reschedule', message }) }); await load(); setMessage('Rescheduling request sent to the tutor and school.'); } catch (error) { setMessage(error.message); } }}>Request reschedule</Button></div>}{role === 'parent' && item.status === 'completed' && !item.parent_confirmation && <div className="flex gap-2"><Button size="sm" onClick={async () => { try { await tutoringApi(`/lessons/${item.id}`, { method: 'PATCH', body: JSON.stringify({ action: 'confirm_completion' }) }); await load(); setMessage('Lesson completion confirmed.'); } catch (error) { setMessage(error.message); } }}>Confirm lesson</Button><Button size="sm" variant="outline" onClick={async () => { const message = window.prompt('Describe the problem with this lesson:'); if (message === null) return; try { await tutoringApi(`/lessons/${item.id}`, { method: 'PATCH', body: JSON.stringify({ action: 'report_problem', message }) }); await load(); setMessage('Problem reported to the school.'); } catch (error) { setMessage(error.message); } }}>Report problem</Button></div>}{role === 'parent' && item.status === 'completed' && item.parent_confirmation === 'confirmed' && !data.reviews.some((review) => review.request_id === item.request_id) && <Button size="sm" variant="outline" onClick={() => submitReview(item)}>Review tutor</Button>}</div>)}</section>
+        <section className="surface p-5"><h2 className="mb-3 font-semibold">Tutoring timetable</h2>{data.lessons.map((item) => <div key={item.id} className="flex flex-wrap justify-between gap-2 border-t py-3 text-sm"><div><p className="font-medium">{item.subject} · {item.student_name}</p><p className="text-xs text-muted-foreground">{item.date} · {item.time} · {item.duration} · {item.teaching_mode} · {item.status}</p>{item.teaching_mode === 'online' && item.meeting_link && <a className="text-xs text-primary underline" href={item.meeting_link} target="_blank" rel="noreferrer">Open meeting</a>}{item.parent_confirmation && <p className="text-xs text-muted-foreground">{item.parent_confirmation === 'dispute_resolved_against_tutor' ? 'The school upheld the lesson dispute; this lesson is not eligible for tutor payout.' : `Parent confirmation: ${item.parent_confirmation}`}</p>}</div>{role === 'teacher' && ['scheduled','rescheduled','reschedule_requested','cancellation_requested'].includes(item.status) && <div className="flex flex-wrap gap-2"><Button size="sm" variant="outline" onClick={async () => { try { const attendance = window.prompt('Student attendance (present / absent):', 'present'); if (attendance === null) return; const lesson_report = window.prompt('Brief lesson report (optional):', '') || ''; await tutoringApi(`/lessons/${item.id}`, { method: 'PATCH', body: JSON.stringify({ status: 'completed', attendance, lesson_report }) }); await load(); setMessage('Lesson marked completed. Waiting for parent confirmation.'); } catch (error) { setMessage(error.message); } }}>Mark completed</Button><Button size="sm" variant="outline" onClick={async () => { try { await tutoringApi(`/lessons/${item.id}`, { method: 'PATCH', body: JSON.stringify({ status: 'cancelled' }) }); await load(); setMessage('Lesson cancellation recorded.'); } catch (error) { setMessage(error.message); } }}>Cancel lesson</Button><Button size="sm" variant="outline" onClick={async () => { const date=window.prompt('New lesson date (YYYY-MM-DD):',item.date); if(!date)return; const time=window.prompt('New lesson time (HH:MM):',item.time); if(!time)return; try { await tutoringApi(`/lessons/${item.id}`, { method: 'PATCH', body: JSON.stringify({ status: 'rescheduled', date, time }) }); await load(); setMessage('Lesson rescheduled.'); } catch (error) { setMessage(error.message); } }}>Reschedule</Button></div>}{role === 'parent' && ['scheduled','rescheduled'].includes(item.status) && <div className="flex gap-2"><Button size="sm" variant="outline" onClick={async () => { const message=window.prompt('Optional reason for requesting cancellation:') || ''; try { await tutoringApi(`/lessons/${item.id}`, { method: 'PATCH', body: JSON.stringify({ action: 'request_cancellation', message }) }); await load(); setMessage('Cancellation request sent to the tutor and school.'); } catch (error) { setMessage(error.message); } }}>Request cancellation</Button><Button size="sm" variant="outline" onClick={async () => { const message=window.prompt('Preferred alternative date and time:') || ''; try { await tutoringApi(`/lessons/${item.id}`, { method: 'PATCH', body: JSON.stringify({ action: 'request_reschedule', message }) }); await load(); setMessage('Rescheduling request sent to the tutor and school.'); } catch (error) { setMessage(error.message); } }}>Request reschedule</Button></div>}{role === 'parent' && item.status === 'completed' && !item.parent_confirmation && <div className="flex gap-2"><Button size="sm" onClick={async () => { try { await tutoringApi(`/lessons/${item.id}`, { method: 'PATCH', body: JSON.stringify({ action: 'confirm_completion' }) }); await load(); setMessage('Lesson completion confirmed.'); } catch (error) { setMessage(error.message); } }}>Confirm lesson</Button><Button size="sm" variant="outline" onClick={async () => { const message = window.prompt('Describe the problem with this lesson:'); if (message === null) return; try { await tutoringApi(`/lessons/${item.id}`, { method: 'PATCH', body: JSON.stringify({ action: 'report_problem', message }) }); await load(); setMessage('Problem reported to the school.'); } catch (error) { setMessage(error.message); } }}>Report problem</Button></div>}{role === 'parent' && item.status === 'completed' && item.parent_confirmation === 'confirmed' && !data.reviews.some((review) => review.request_id === item.request_id) && <Button size="sm" variant="outline" onClick={() => submitReview(item)}>Review tutor</Button>}</div>)}</section>
       )}
 
+      {role === 'student' && data.lessons.length > 0 && (
+        <section className="surface space-y-3 p-5">
+          <h2 className="font-semibold">Manage my tutoring lessons</h2>
+          {data.lessons.map((item) => (
+            <div key={item.id} className="border-t py-3 text-sm">
+              <p className="font-medium">{item.subject} · {item.date} · {item.time}</p>
+              {['scheduled','rescheduled'].includes(item.status) && <div className="mt-2 flex flex-wrap gap-2"><Button size="sm" variant="outline" onClick={() => updateLesson(item.id, { action:'request_cancellation', message:window.prompt('Optional reason for cancellation:') || '' }, 'Cancellation request sent to the tutor and school.')}>Request cancellation</Button><Button size="sm" variant="outline" onClick={() => updateLesson(item.id, { action:'request_reschedule', message:window.prompt('Preferred alternative date and time:') || '' }, 'Rescheduling request sent to the tutor and school.')}>Request reschedule</Button></div>}
+              {item.status === 'completed' && !item.parent_confirmation && <div className="mt-2 flex flex-wrap gap-2"><Button size="sm" onClick={() => updateLesson(item.id, { action:'confirm_completion' }, 'Lesson completion confirmed.')}>Confirm lesson</Button><Button size="sm" variant="outline" onClick={() => { const message=window.prompt('Describe the problem with this lesson:'); if(message!==null)updateLesson(item.id, { action:'report_problem', message }, 'Problem reported to the school.'); }}>Report problem</Button></div>}
+            </div>
+          ))}
+        </section>
+      )}
+      {role === 'admin' && data.lessons.some((item) => ['cancellation_requested','reschedule_requested'].includes(item.status) || item.parent_confirmation === 'disputed') && (
+        <section className="surface space-y-3 p-5">
+          <h2 className="font-semibold">Tutoring lesson resolutions</h2>
+          {data.lessons.filter((item) => ['cancellation_requested','reschedule_requested'].includes(item.status) || item.parent_confirmation === 'disputed').map((item) => (
+            <div key={item.id} className="border-t py-3">
+              <p className="text-sm font-medium">{item.subject} · {item.student_name} · {item.status}</p>
+              {item.parent_request_note && <p className="text-xs text-muted-foreground">Parent note: {item.parent_request_note}</p>}
+              {item.parent_dispute_note && <p className="text-xs text-muted-foreground">Dispute: {item.parent_dispute_note}</p>}
+              {item.status === 'cancellation_requested' && <div className="mt-2 flex gap-2"><Button size="sm" onClick={() => updateLesson(item.id, { action:'resolve_cancellation', resolution:'approved' }, 'Cancellation approved.')}>Approve cancellation</Button><Button size="sm" variant="outline" onClick={() => updateLesson(item.id, { action:'resolve_cancellation', resolution:'rejected' }, 'Cancellation request rejected.')}>Reject cancellation</Button></div>}
+              {item.status === 'reschedule_requested' && <div className="mt-2 flex gap-2"><Button size="sm" onClick={() => { const date=window.prompt('Approved new lesson date (YYYY-MM-DD):',item.date); if(!date)return; const time=window.prompt('Approved new lesson time (HH:MM):',item.time); if(!time)return; updateLesson(item.id, { action:'resolve_reschedule', resolution:'approved', date, time }, 'Reschedule approved.'); }}>Approve reschedule</Button><Button size="sm" variant="outline" onClick={() => updateLesson(item.id, { action:'resolve_reschedule', resolution:'rejected' }, 'Reschedule request rejected.')}>Reject reschedule</Button></div>}
+              {item.parent_confirmation === 'disputed' && <div className="mt-2 flex gap-2"><Button size="sm" onClick={() => updateLesson(item.id, { action:'resolve_dispute', resolution:'confirmed' }, 'Lesson confirmed; payout eligibility recalculated.')}>Dismiss dispute and confirm lesson</Button><Button size="sm" variant="outline" onClick={() => updateLesson(item.id, { action:'resolve_dispute', resolution:'rejected' }, 'Dispute upheld; lesson remains ineligible for payout.')}>Uphold dispute</Button></div>}
+            </div>
+          ))}
+        </section>
+      )}
+      {role === 'student' && data.lessons.some((item) => item.status === 'completed' && item.parent_confirmation === 'confirmed') && (
+        <section className="surface p-5"><h2 className="mb-3 font-semibold">Tutoring reviews</h2>{data.lessons.filter((item) => item.status === 'completed' && item.parent_confirmation === 'confirmed' && !data.reviews.some((review) => review.request_id === item.request_id)).map((item) => <div key={item.id} className="flex items-center justify-between gap-2 border-t py-3 text-sm"><span>{item.subject} · {item.tutor_name}</span><Button size="sm" variant="outline" onClick={() => submitReview(item)}>Review tutor</Button></div>)}</section>
+      )}
       {data.reviews?.length > 0 && <section className="surface p-5"><h2 className="mb-3 font-semibold">Tutoring reviews and feedback</h2>{data.reviews.map((review) => <div key={review.id} className="border-t py-3 text-sm"><div className="flex flex-wrap justify-between gap-2"><strong>{review.tutor_name} · {review.subject}</strong><span>Overall {review.overall_rating}/5</span></div><p className="text-xs text-muted-foreground">Teaching {review.teaching_quality}/5 · Punctuality {review.punctuality}/5 · Communication {review.communication}/5</p>{review.comment && <p className="mt-1 text-sm">{review.comment}</p>}</div>)}</section>}
 
       {data.payments.length > 0 && (
