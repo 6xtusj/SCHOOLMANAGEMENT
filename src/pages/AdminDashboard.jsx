@@ -8,76 +8,90 @@ import StatCard from '@/components/StatCard';
 import { base44 } from '@/api/base44Client';
 import { billingFor, items, LEVELS, naira, paidFor, today } from '@/lib/school';
 import { getSchoolSettings } from '@/lib/schoolSettings';
-import usePortalUser from '@/lib/usePortalUser';
+import { useAuth } from '@/lib/AuthContext';
 
 export default function AdminDashboard() {
-  const { user } = usePortalUser();
+  const { user } = useAuth();
   const [data, setData] = useState(null);
+  const [loadError, setLoadError] = useState('');
+  const [retry, setRetry] = useState(0);
 
   useEffect(() => {
+    let cancelled = false;
     (async () => {
-      const settings = await getSchoolSettings();
-      const session = settings.session || '';
-      const term = settings.term || '';
-      const todayName = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'][new Date().getDay()];
+      setLoadError('');
+      try {
+        const settings = await getSchoolSettings();
+        const session = settings.session || '';
+        const term = settings.term || '';
+        const todayName = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'][new Date().getDay()];
 
-      // Scoped queries: only this term's submitted sheets and today's lessons.
-      const [studentRes, staffRes, feeRes, payRes, resultRes, noticeRes, attRes, lessonRes, requestRes] = await Promise.all([
-        base44.entities.Student.list({ sort: 'full_name', limit: 500 }),
-        base44.entities.StaffProfile.list({ limit: 200 }),
-        base44.entities.FeeItem.list({ limit: 200 }),
-        base44.entities.Payment.list({ sort: '-created_date', limit: 500 }),
-        base44.entities.Result.filter({ session, term, status: 'submitted' }, { limit: 1000 }),
-        base44.entities.Notice.list({ sort: '-created_date', limit: 3 }),
-        base44.entities.Attendance.filter({ date: today() }, { limit: 800 }),
-        base44.entities.TimetableEntry.filter({ day: todayName }, { limit: 400 }),
-        base44.entities.PortalRequest.list({ sort: '-created_date', limit: 500 }),
-      ]);
-      const students = items(studentRes).filter((s) => s.status === 'Active');
-      const fees = items(feeRes);
-      const payments = items(payRes).filter((p) => p.session === session && p.term === term);
-      const collected = paidFor(payments);
-      const outstanding = students.reduce((sum, s) => {
-        const billed = billingFor(s, fees, session, term);
-        const paid = paidFor(items(payRes).filter((p) => p.student_id === s.id && p.session === session && p.term === term));
-        return sum + Math.max(billed - paid, 0);
-      }, 0);
+        // Scoped queries: only this term's submitted sheets and today's lessons.
+        const [studentRes, staffRes, feeRes, payRes, resultRes, noticeRes, attRes, lessonRes, requestRes] = await Promise.all([
+          base44.entities.Student.list({ sort: 'full_name', limit: 500 }),
+          base44.entities.StaffProfile.list({ limit: 200 }),
+          base44.entities.FeeItem.list({ limit: 200 }),
+          base44.entities.Payment.list({ sort: '-created_date', limit: 500 }),
+          base44.entities.Result.filter({ session, term, status: 'submitted' }, { limit: 1000 }),
+          base44.entities.Notice.list({ sort: '-created_date', limit: 3 }),
+          base44.entities.Attendance.filter({ date: today() }, { limit: 800 }),
+          base44.entities.TimetableEntry.filter({ day: todayName }, { limit: 400 }),
+          base44.entities.PortalRequest.list({ sort: '-created_date', limit: 500 }),
+        ]);
+        if (cancelled) return;
 
-      const results = items(resultRes);
-      const approvalMap = new Map();
-      results.filter((r) => r.status === 'submitted').forEach((r) => {
-        const key = `${r.class_arm_id}|${r.subject_id}`;
-        const entry = approvalMap.get(key) || { subject: r.subject_name, arm: r.class_arm_name, teacher: r.teacher_email, entries: 0 };
-        entry.entries += 1;
-        approvalMap.set(key, entry);
-      });
+        const students = items(studentRes).filter((s) => s.status === 'Active');
+        const fees = items(feeRes);
+        const allPayments = items(payRes);
+        const payments = allPayments.filter((payment) => payment.session === session && payment.term === term);
+        const paidByStudent = new Map();
+        for (const payment of payments) {
+          const amount = Number(payment.amount) || 0;
+          const signedAmount = payment.type === 'refund' || payment.type === 'reversal' ? -amount : amount;
+          paidByStudent.set(payment.student_id, (paidByStudent.get(payment.student_id) || 0) + signedAmount);
+        }
+        const financials = students.reduce((totals, student) => {
+          const balance = billingFor(student, fees, session, term) - (paidByStudent.get(student.id) || 0);
+          totals.outstanding += Math.max(balance, 0);
+          if (balance > 0) totals.debtors += 1;
+          return totals;
+        }, { outstanding: 0, debtors: 0 });
 
-      const marked = items(attRes);
+        const results = items(resultRes);
+        const approvalMap = new Map();
+        results.filter((r) => r.status === 'submitted').forEach((r) => {
+          const key = `${r.class_arm_id}|${r.subject_id}`;
+          const entry = approvalMap.get(key) || { subject: r.subject_name, arm: r.class_arm_name, teacher: r.teacher_email, entries: 0 };
+          entry.entries += 1;
+          approvalMap.set(key, entry);
+        });
 
-      setData({
-        settings,
-        studentCount: students.length,
-        staffCount: items(staffRes).filter((s) => s.active).length,
-        collected,
-        outstanding,
-        debtors: students.filter((s) => {
-          const billed = billingFor(s, fees, session, term);
-          const paid = paidFor(items(payRes).filter((p) => p.student_id === s.id && p.session === session && p.term === term));
-          return billed - paid > 0;
-        }).length,
-        enrolment: LEVELS.map((level) => ({ level, count: students.filter((s) => s.level === level).length })),
-        approvals: [...approvalMap.values()].slice(0, 4),
-        pendingCount: approvalMap.size,
-        notices: items(noticeRes),
-        markedArms: new Set(marked.map((m) => m.class_arm_id)).size,
-        submittedSheets: approvalMap.size,
-        paymentsToday: items(payRes).filter((p) => p.paid_on === today()).length,
-        lessonsToday: items(lessonRes).length,
-        requests: items(requestRes),
-        pendingRequests: items(requestRes).filter((r) => !['resolved', 'rejected'].includes(r.status)).length,
-      });
+        const marked = items(attRes);
+
+        setData({
+          settings,
+          studentCount: students.length,
+          staffCount: items(staffRes).filter((s) => s.active).length,
+          collected: paidFor(payments),
+          outstanding: financials.outstanding,
+          debtors: financials.debtors,
+          enrolment: LEVELS.map((level) => ({ level, count: students.filter((s) => s.level === level).length })),
+          approvals: [...approvalMap.values()].slice(0, 4),
+          pendingCount: approvalMap.size,
+          notices: items(noticeRes),
+          markedArms: new Set(marked.map((m) => m.class_arm_id)).size,
+          submittedSheets: approvalMap.size,
+          paymentsToday: allPayments.filter((p) => p.paid_on === today()).length,
+          lessonsToday: items(lessonRes).length,
+          requests: items(requestRes),
+          pendingRequests: items(requestRes).filter((r) => !['resolved', 'rejected'].includes(r.status)).length,
+        });
+      } catch (error) {
+        if (!cancelled) setLoadError(error.message || 'Could not load school records.');
+      }
     })();
-  }, []);
+    return () => { cancelled = true; };
+  }, [retry]);
 
   const summary = useMemo(() => data, [data]);
 
@@ -93,7 +107,15 @@ export default function AdminDashboard() {
       />
 
       {!summary ? (
-        <div className="flex items-center gap-2 py-10 text-sm text-muted-foreground"><Loader2 className="h-4 w-4 animate-spin" /> Loading school records…</div>
+        loadError ? (
+          <div className="surface max-w-xl p-5" role="alert">
+            <p className="text-sm font-semibold">Could not load school records</p>
+            <p className="mt-1 text-sm text-muted-foreground">{loadError}</p>
+            <button className="mt-3 text-sm font-medium text-primary underline" onClick={() => setRetry((attempt) => attempt + 1)}>Try again</button>
+          </div>
+        ) : (
+          <div className="flex items-center gap-2 py-10 text-sm text-muted-foreground"><Loader2 className="h-4 w-4 animate-spin" /> Loading school records…</div>
+        )
       ) : (
         <>
           <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
@@ -138,7 +160,7 @@ export default function AdminDashboard() {
                 )}
               </div>
               <Link to="/admin/results" className="mt-4 inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline">
-                Review results <ArrowUpRight className="h-3.5 w-3.5" />
+                {summary.pendingCount ? `Review ${summary.pendingCount} pending result sheet${summary.pendingCount === 1 ? '' : 's'}` : 'Open results'} <ArrowUpRight className="h-3.5 w-3.5" />
               </Link>
             </div>
           </div>
@@ -172,7 +194,7 @@ export default function AdminDashboard() {
                 <Row label="Lessons on today's timetable" value={summary.lessonsToday} />
                 <Row label="Student/parent requests awaiting response" value={summary.pendingRequests} />
               </div>
-              <Link to="/admin/requests" className="mt-4 inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline">Open student & parent requests <ArrowUpRight className="h-3.5 w-3.5" /></Link>
+              <Link to="/admin/requests" className="mt-4 inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline">{summary.pendingRequests ? `Respond to ${summary.pendingRequests} pending request${summary.pendingRequests === 1 ? '' : 's'}` : 'View student & parent requests'} <ArrowUpRight className="h-3.5 w-3.5" /></Link>
             </div>
           </div>
         </>
